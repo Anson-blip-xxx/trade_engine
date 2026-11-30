@@ -73,7 +73,10 @@ s3 200 个键 4.352ms；任务 PK 每次最多一行。完整 UPDATE 仅 EXPLAIN
 实际接管发现第二个独立状态机问题：首次异步 stop 未确认时记录 DRAINING /
 SOURCE_PROCESS_NOT_STOPPED；下一轮旧 worker 的 alive 已为 false，控制器却
 先进入故障恢复分支，重建旧 epoch 36。日志已经证明旧进程能退出，问题是
-把正常的异步停机当成崩溃恢复；反复重建使待处理 epoch 37 无法激活。
+把正常的异步停机当成崩溃恢复；反复重建延迟了待处理 epoch 37 的激活。
+后续查完整事件确认：37 在 14:50:35 最终得到一次及时停止确认后曾进入
+ACTIVE；14:52:19 正常停机准备追加修复，标记 CONTROLLER_RESTART_RECOVERY。
+因此它是依赖停机时序的恢复循环，不是任何情况下都不能激活。
 这是现有 Fake Worker 测试没有模拟的路径（stop 返回 false 时仍 alive=true）。
 必须保留旧 handle 到明确退出，停后重新验证当前目标和账户覆盖，不可通过
 跳过停止证明、篡改路由或放宽账户校验来“恢复”。后续实际发布证据另记。
@@ -84,3 +87,40 @@ SOURCE_PROCESS_NOT_STOPPED；下一轮旧 worker 的 alive 已为 false，控制
 新增 11 项用例覆盖 1/3 次异步等待及这些安全分支。控制器、路由、worker、
 进程隔离和健康检查回归 **323 passed，44.74 秒**（隔离库已回收），暂停启动
 和 shutdown 另 **48 passed，0.67 秒**。Ruff 与差异检查通过。
+
+## 最终上线状态
+
+不可变 release `typed-claim-e84ac74-20261130` 于 14:54 UTC+8 启动。由于
+37 已经使用，重启按安全约定恢复 37 DRAINING；管理 CURRENT、交易所库存
+再次确认空仓和两类挂单为空后，使用账户控制角色追加同绑定 epoch 38。
+**14:55:50.929271 UTC+8** 激活 38 ACTIVE，blockers 为空、pending request
+为空、execution_authorized=true。策略仍 generation 6 ACTIVE，配置摘要
+`49f59cdc91a5990c0a515ad310018fc4f1210f971d19da1d82c53d78a215030f`
+不变；未更改风险比例、杠杆、账户和 LIVE 配置。
+
+GitHub `feature/v2-architecture` 已推送队列修复 `9c7ac85` 和控制器修复
+`e84ac74`。服务 PID 3926704、自动重启计数 0。
+
+### 实际消费核验（同一组身份，不换样本）
+
+14:56:07 → 14:57:17 UTC+8 的两个只读快照，固定第一轮的信号 UUID：
+
+| 来源 | 固定样本数 | 有任务 | 已尝试消费的信号数 |
+| --- | ---: | ---: | ---: |
+| quant | 100 | 32 → 38 | 12 → 18 |
+| s3 | 100 | 7 → 12 | 0 → 3 |
+| tv_bridge | 当前有效 0 | 不适用 | 不适用 |
+
+三个 claim 游标持续提交；38 保持 ACTIVE、无 blockers，观察期间无
+typed-entry-claim/history 异常。真实尝试增加证明不是只推进发现游标。
+短窗不代表跨日容量验收，不推断全部 51 万历史任务已经完成。
+
+这批样本仍无冻结候选或 typed intent，quant 有 8 条 CANDLE_ARCHIVE_STALE；
+行情超龄继续按单信号拒绝并退避，不放宽数据门槛。部分返回型 DEFERRED
+原因仅留在批次内存，task error_code 为空不能推断为 NO_SETUP，这是后续
+可观测性缺口。TV 当前没有有效输入，不据此宣称 webhook 成功或失败。
+
+14:58:02 真实只读库存仍无持仓、无普通/条件挂单；进程明确 SANDBOX、
+TYPED_STRATEGY、双 entry=true、杠杆 2。未制造测试信号或订单，未宣称自然
+开仓、保护、平仓全流程已取得新成交证据。其他行情、数据库、缓存、看板及
+TV 入口服务均 active/running；磁盘约 82GiB 可用，无需以删除业务数据恢复。
