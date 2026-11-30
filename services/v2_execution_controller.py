@@ -212,8 +212,70 @@ class ExecutionController:
             return ["RESUME_READINESS_UNAVAILABLE"]
         return ["RESUME_READINESS_UNAVAILABLE"]
 
+    def _continue_delayed_stop(self, actual):
+        """Finish an explicit handover, not crash-recover a closing worker.
+
+        A stop request can make alive()/healthy() false before every child has
+        confirmed exit. Retain the owner and retry its stop before considering
+        worker recovery; otherwise each retry creates another old-epoch manager
+        whose first asynchronous stop also fails to confirm in time.
+        """
+        if self.worker.stop() is not True:
+            return
+        # Re-read after the potentially slow stop: a superseding request must
+        # pass its own checks, never inherit an earlier target's authorization.
+        desired = self.desired()
+        self.record(actual, "STOPPED")
+        self.worker = None
+        if desired is None or desired["epoch"] <= actual["epoch"]:
+            self.start(actual, recovering=True)
+            return
+        same_binding = all(
+            actual[key] == desired[key]
+            for key in ("target_registry", "binding_version")
+        )
+        if same_binding and self.resume_preflight is not None:
+            if self._resume_check(desired):
+                self.start(actual, recovering=True)
+                return
+            if not self.start(desired) and self.worker is None:
+                self.start(desired, recovering=True)
+            return
+        # Cross-account / credential handover requires fresh source flatness
+        # AND target readiness after the old writer is confirmed gone.
+        try:
+            blockers = self.source_clear(actual)
+            if not isinstance(blockers, list) or any(
+                not isinstance(item, str) or not item for item in blockers
+            ):
+                raise ValueError("SOURCE_READINESS_UNAVAILABLE")
+            if blockers:
+                self.start(actual, recovering=True)
+                return
+            blockers = self.preflight(desired)
+            if not isinstance(blockers, list) or any(
+                not isinstance(item, str) or not item for item in blockers
+            ):
+                raise ValueError("TARGET_READINESS_UNAVAILABLE")
+        except Exception:  # noqa: BLE001 - uncertain facts restore management only
+            self.start(actual, recovering=True)
+            return
+        if blockers:
+            self.reject(desired, blockers)
+            self.start(actual, recovering=True)
+            return
+        self.start(desired)
+
     def step(self):
         actual, desired = self.actual(), self.desired()
+        if (
+            actual
+            and actual["phase"] == "DRAINING"
+            and "SOURCE_PROCESS_NOT_STOPPED" in actual["blockers"]
+            and self.worker is not None
+        ):
+            self._continue_delayed_stop(actual)
+            return
         if (
             actual
             and actual["phase"] in {"BLOCKED", "STOPPED"}

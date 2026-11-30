@@ -59,4 +59,28 @@ s3 200 个键 4.352ms；任务 PK 每次最多一行。完整 UPDATE 仅 EXPLAIN
 旧 worker 退出后切不可变 release。管理恢复 CURRENT 后，以同账户新 epoch
 显式恢复开仓。不得以 systemd active 或历史过期终结代替真实成交验收。
 
-最终测试和发布证据在实际完成后追加。
+## 冻结回归与首次部署
+
+队列/维护/候选/行情/调度/准备/部署执行的 16 文件隔离回归：
+**555 passed，243.12 秒**，诊断 `/tmp/v2-data-qa.wfAWqb`；临时数据库已回收。
+此结果不替代真实路由恢复和成交验证。
+
+14:48 UTC+8 只读交易所再次确认无持仓及两类挂单，库内无活动 episode、
+无未完成订单。发布 generation 5 DRAINING 后正常停止，MainPID=0、cgroup
+清空；应用加法游标迁移，切换 `typed-claim-9c7ac85-20261130`。新进程完成
+管理 CURRENT 后发布 generation 6 ACTIVE，追加同绑定 epoch 37 请求。
+
+实际接管发现第二个独立状态机问题：首次异步 stop 未确认时记录 DRAINING /
+SOURCE_PROCESS_NOT_STOPPED；下一轮旧 worker 的 alive 已为 false，控制器却
+先进入故障恢复分支，重建旧 epoch 36。日志已经证明旧进程能退出，问题是
+把正常的异步停机当成崩溃恢复；反复重建使待处理 epoch 37 无法激活。
+这是现有 Fake Worker 测试没有模拟的路径（stop 返回 false 时仍 alive=true）。
+必须保留旧 handle 到明确退出，停后重新验证当前目标和账户覆盖，不可通过
+跳过停止证明、篡改路由或放宽账户校验来“恢复”。后续实际发布证据另记。
+
+状态机补丁在 alive/healthy 故障恢复前继续既有 DRAINING 停机，旧 handle 不
+丢弃，只有 stop 明确 True 才继续；重新读取最新请求并复核覆盖。不同账户或
+凭据绑定仍需重新验证源账户清空和目标可用；未知证据/无新请求只恢复管理。
+新增 11 项用例覆盖 1/3 次异步等待及这些安全分支。控制器、路由、worker、
+进程隔离和健康检查回归 **323 passed，44.74 秒**（隔离库已回收），暂停启动
+和 shutdown 另 **48 passed，0.67 秒**。Ruff 与差异检查通过。
