@@ -172,6 +172,114 @@ def test_raw_expiry_is_audited_recoverable_and_never_an_order(fenced):
         )
 
 
+@pytest.mark.parametrize("existing_task", [False, True])
+@pytest.mark.parametrize("event_end", [False, True])
+def test_verified_raw_terminal_retires_ready_without_erasing_history(
+    fenced, existing_task, event_end
+):
+    selected = case(fenced)
+    identity, _ = raw(
+        fenced.admin,
+        **(
+            {"signal": "EVENT_END", "expires_at_ms": clock(fenced.admin) + 60000}
+            if event_end
+            else {}
+        ),
+    )
+    consumer = selected.worker.scope.consumer
+    if existing_task:
+        with fenced.admin() as conn:
+            conn.execute(
+                "INSERT INTO v2_strategy_tasks(consumer,signal_id,attempts,error_code) "
+                "VALUES(%s,%s,7,'CANDLE_HISTORY_INCOMPLETE')",
+                (consumer, identity),
+            )
+    assert adapter(fenced, selected).maintain(identity)["status"] == (
+        "IGNORED" if event_end else "EXPIRED"
+    )
+    with fenced.admin() as conn:
+        first = conn.execute(
+            "SELECT completed_at,attempts,error_code,lease_token,lease_until "
+            "FROM v2_strategy_tasks WHERE consumer=%s AND signal_id=%s",
+            (consumer, identity),
+        ).fetchone()
+        assert first[0] is not None
+        assert first[1:] == (7 if existing_task else 0, None, None, None)
+        assert (
+            conn.execute(
+                "SELECT 1 FROM v2_strategy_ready WHERE consumer=%s AND signal_id=%s",
+                (consumer, identity),
+            ).fetchone()
+            is None
+        )
+    adapter(fenced, selected).maintain(identity)
+    with fenced.admin() as conn:
+        assert (
+            conn.execute(
+                "SELECT completed_at,attempts,error_code,lease_token,lease_until "
+                "FROM v2_strategy_tasks WHERE consumer=%s AND signal_id=%s",
+                (consumer, identity),
+            ).fetchone()
+            == first
+        )
+
+
+def test_raw_maintenance_keeps_live_lease_then_repairs_original_receipt(fenced):
+    selected = case(fenced)
+    migration(fenced.admin)
+    identity, _ = raw(fenced.admin)
+    consumer, token = selected.worker.scope.consumer, uuid4()
+    with fenced.admin() as conn:
+        conn.execute(
+            "INSERT INTO v2_strategy_tasks(consumer,signal_id,lease_token,lease_until,attempts) "
+            "VALUES(%s,%s,%s,clock_timestamp()+interval '1 minute',3)",
+            (consumer, identity, token),
+        )
+    assert adapter(fenced, selected).maintain(identity)["status"] == "EXPIRED"
+    with fenced.admin() as conn:
+        assert conn.execute(
+            "SELECT completed_at,lease_token,attempts FROM v2_strategy_tasks "
+            "WHERE consumer=%s AND signal_id=%s",
+            (consumer, identity),
+        ).fetchone() == (None, token, 3)
+        # Simulate a crashed owner's lease expiring; immutable expiry proof is
+        # already stored. The background sweep must no longer skip this row.
+        conn.execute(
+            "UPDATE v2_strategy_tasks SET lease_until=clock_timestamp()-interval '1 second' "
+            "WHERE consumer=%s AND signal_id=%s",
+            (consumer, identity),
+        )
+    result = sweep(fenced, selected)
+    assert identity not in result["signals"]
+    with fenced.admin() as conn:
+        assert conn.execute(
+            "SELECT completed_at IS NOT NULL,lease_token,attempts FROM v2_strategy_tasks "
+            "WHERE consumer=%s AND signal_id=%s",
+            (consumer, identity),
+        ).fetchone() == (True, None, 3)
+
+
+def test_forged_raw_receipt_cannot_retire_task(fenced):
+    selected = case(fenced)
+    identity, _ = raw(fenced.admin)
+    consumer = selected.worker.scope.consumer
+    with fenced.admin() as conn:
+        conn.execute(
+            "INSERT INTO v2_strategy_tasks(consumer,signal_id) VALUES(%s,%s)",
+            (consumer, identity),
+        )
+    Signals(fenced.admin).complete(
+        consumer=consumer, signal_id=identity, outcome="EXPIRED", reason=RAW_EXPIRED
+    )
+    with pytest.raises(ValueError, match="DURABLE_STATE_CONFLICT"):
+        adapter(fenced, selected).maintain(identity)
+    with fenced.admin() as conn:
+        assert conn.execute(
+            "SELECT completed_at FROM v2_strategy_tasks WHERE consumer=%s AND signal_id=%s",
+            (consumer, identity),
+        ).fetchone() == (None,)
+
+
 @pytest.mark.parametrize("observation", ["UNKNOWN", "NO_SETUP", "NO_BUDGET"])
 def test_unknown_and_no_setup_are_waits_until_actual_source_expiry(fenced, observation):
     selected = case(fenced)
@@ -253,6 +361,11 @@ def test_revoked_owner_cannot_terminalize_or_checkpoint(fenced, cause):
 
 def test_original_frozen_candidate_wins_even_when_expired(fenced):
     selected = case(fenced)
+    with fenced.admin() as conn:
+        conn.execute(
+            "INSERT INTO v2_strategy_tasks(consumer,signal_id) VALUES(%s,%s)",
+            (selected.worker.scope.consumer, selected.identity),
+        )
     advanced = at_database_time(fenced.admin, selected.plan.expires_at_ms + 1)
     before = counts(fenced.admin)
     assert (
@@ -266,10 +379,20 @@ def test_original_frozen_candidate_wins_even_when_expired(fenced):
         is not None
     )
     assert counts(fenced.admin) == before
+    with fenced.admin() as conn:
+        assert conn.execute(
+            "SELECT completed_at FROM v2_strategy_tasks WHERE consumer=%s AND signal_id=%s",
+            (selected.worker.scope.consumer, selected.identity),
+        ).fetchone() == (None,)
 
 
 def test_original_intent_receipt_wins_over_raw_expiry(fenced):
     selected = pending(fenced)
+    with fenced.admin() as conn:
+        conn.execute(
+            "INSERT INTO v2_strategy_tasks(consumer,signal_id) VALUES(%s,%s)",
+            (selected.worker.scope.consumer, selected.identity),
+        )
     advanced = at_database_time(fenced.admin, selected.plan.expires_at_ms + 1)
     before = counts(fenced.admin)
     result = adapter(fenced, selected, connect=advanced).maintain(selected.identity)
@@ -279,6 +402,11 @@ def test_original_intent_receipt_wins_over_raw_expiry(fenced):
         == selected.episode
     )
     assert counts(fenced.admin) == before
+    with fenced.admin() as conn:
+        assert conn.execute(
+            "SELECT completed_at FROM v2_strategy_tasks WHERE consumer=%s AND signal_id=%s",
+            (selected.worker.scope.consumer, selected.identity),
+        ).fetchone() == (None,)
 
 
 def test_wrong_source_is_not_a_receipt_in_this_lane(fenced):

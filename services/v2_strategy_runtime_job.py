@@ -416,6 +416,9 @@ def _real_producer(connect, *, config, source, stop, guard, reader, private):
         stop=stop,
         guard=guard,
         store_factory=MaintainedEntryStore,
+        market_max_age_ms=min(
+            90000, MarketPolicy.read(connect, "SANDBOX").context_max_age_ms
+        ),
     ), public
 
 

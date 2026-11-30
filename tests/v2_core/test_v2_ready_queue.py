@@ -644,3 +644,238 @@ def test_claim_plan_stays_on_ready_and_primary_key_with_large_completed_history(
         assert conn.execute(
             "SELECT count(*) FROM v2_strategy_tasks WHERE completed_at IS NOT NULL"
         ).fetchone() == (20001,)
+
+
+def bounded_scheduler(worker):
+    queue = StrategyScheduler(worker, context_provider=lambda _: {})
+    queue.bounded_claims = True
+    return queue
+
+
+def test_typed_claim_large_expired_ready_set_cannot_starve_fresh_work(database):
+    claims = []
+    worker = ignored_worker(recording_database(database, claims))
+    with database() as conn:
+        conn.execute(
+            """WITH signals AS (
+              INSERT INTO v2_inbound_signals
+                (signal_id,source,environment,request_key,snapshot)
+              SELECT md5('typed-ready-history-'||n::text)::uuid,'tv_bridge','SANDBOX',
+                'typed-ready-history-'||n::text,
+                jsonb_build_object('observed_at',1,'expires_at_ms',2,
+                  'symbol','ETHUSDT','signal','TREND_UP','features','{}'::jsonb)
+              FROM generate_series(1,20000) n RETURNING signal_id
+            ) INSERT INTO v2_strategy_tasks(consumer,signal_id)
+              SELECT %s,signal_id FROM signals""",
+            (worker.scope.consumer,),
+        )
+        conn.execute(
+            (
+                Path(__file__).resolve().parents[2]
+                / "db/migrations/20261127_strategy_history_seek.sql"
+            ).read_text()
+        )
+        for table in ("v2_strategy_tasks", "v2_strategy_ready", "v2_inbound_signals"):
+            conn.execute(sql.SQL("ANALYZE {}").format(sql.Identifier(table)))
+    current = scheduler_signal(database, "typed-current")
+    queue = bounded_scheduler(worker)
+    assert queue.run_once(1, hot_only=True) == {current: "IGNORED"}
+    assert queue.last_run_diagnostics["claim_window"] == {
+        "live_scanned": 1,
+        "history_scanned": 100,
+    }
+    # Capture the exact real claim and verify the final canonical updates use
+    # the bounded identities, rather than the size of the entire ready set.
+    query, params = claims[0]
+    assert "candidate_keys AS MATERIALIZED" not in query
+    with database() as conn:
+        plan = conn.execute("EXPLAIN (FORMAT JSON) " + query, params).fetchone()[0][0]
+        scans = [
+            node
+            for node in plan_nodes(plan["Plan"])
+            if node.get("Relation Name") == "v2_strategy_tasks"
+            and node["Node Type"] != "ModifyTable"
+        ]
+        assert scans
+        assert all(
+            node["Node Type"] == "Tid Scan" or "signal_id" in node.get("Index Cond", "")
+            for node in scans
+        )
+        assert conn.execute(
+            "SELECT completed_at IS NOT NULL,attempts FROM v2_strategy_tasks "
+            "WHERE consumer=%s AND signal_id=%s",
+            (worker.scope.consumer, current),
+        ).fetchone() == (True, 1)
+        assert conn.execute("SELECT count(*) FROM v2_strategy_ready").fetchone() == (
+            20000,
+        )
+    # Durable hints survive a new disposable job, and old work also progresses.
+    recovered = bounded_scheduler(worker).run_once(1, hot_only=True)
+    assert len(recovered) == 1 and set(recovered.values()) == {"EXPIRED"}
+    with database() as conn:
+        assert conn.execute("SELECT count(*) FROM v2_strategy_ready").fetchone() == (
+            19999,
+        )
+
+
+@pytest.mark.parametrize("mode", ["READY", "CANONICAL"])
+def test_typed_bounded_pages_wrap_and_revisit_released_leases_and_retries(
+    database, mode
+):
+    worker = ignored_worker(database)
+    first = scheduler_signal(database, "typed-leased")
+    second = scheduler_signal(database, "typed-retry")
+    token = str(uuid4())
+    with database() as conn:
+        if mode == "CANONICAL":
+            disable_projection(conn)
+        for identity in (first, second):
+            insert_task(conn, worker.scope.consumer, identity)
+        conn.execute(
+            "UPDATE v2_strategy_tasks SET lease_token=%s,"
+            "lease_until=clock_timestamp()+interval '1 hour' WHERE signal_id=%s",
+            (token, first),
+        )
+        conn.execute(
+            "UPDATE v2_strategy_tasks SET next_attempt_at=clock_timestamp()+interval '1 hour' "
+            "WHERE signal_id=%s",
+            (second,),
+        )
+    assert bounded_scheduler(worker).run_once(1, hot_only=True) == {}
+    with database() as conn:
+        conn.execute(
+            "UPDATE v2_strategy_tasks SET lease_until=clock_timestamp()-interval '1 second' WHERE signal_id=%s",
+            (first,),
+        )
+        conn.execute(
+            "UPDATE v2_strategy_tasks SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE signal_id=%s",
+            (second,),
+        )
+    results = {}
+    for _ in range(3):
+        results.update(bounded_scheduler(worker).run_once(1, hot_only=True))
+    assert results == {first: "IGNORED", second: "IGNORED"}
+    with database() as conn:
+        assert conn.execute("SELECT count(*) FROM v2_strategy_ready").fetchone() == (0,)
+
+
+def test_typed_bounded_page_rollback_and_scope_isolation(database):
+    from v2_core.ready_queue import bounded_claim_page
+
+    worker = ignored_worker(database)
+    first = scheduler_signal(database, "typed-page-one")
+    second = scheduler_signal(database, "typed-page-two")
+    with database() as conn:
+        for identity in (first, second):
+            insert_task(conn, worker.scope.consumer, identity)
+    kwargs = {
+        "consumer": worker.scope.consumer,
+        "source": "tv_bridge",
+        "environment": "SANDBOX",
+        "now": 3,
+        "mode": "READY",
+        "size": 1,
+    }
+    with database() as conn:
+        original = bounded_claim_page(conn, **kwargs)
+        conn.rollback()
+    with database() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM v2_strategy_claim_cursors"
+        ).fetchone() == (0,)
+        assert bounded_claim_page(conn, **kwargs) == original
+    with database() as conn:
+        next_page = bounded_claim_page(conn, **kwargs)
+        assert next_page["signal_ids"] != original["signal_ids"]
+        other = bounded_claim_page(conn, **{**kwargs, "source": "s3"})
+        assert other["live_scanned"] == 0
+        assert other["preferred_ids"] == []
+    with database() as conn:
+        bounded_claim_page(conn, **kwargs)  # empty tail resets both lanes
+    with database() as conn:
+        assert (
+            bounded_claim_page(conn, **kwargs)["signal_ids"] == original["signal_ids"]
+        )
+
+
+def test_typed_bounded_claim_skips_locked_task_and_revisits(database):
+    worker = ignored_worker(lambda: bounded_connection(database))
+    first = scheduler_signal(database, "typed-lock-first", expires=9)
+    second = scheduler_signal(database, "typed-lock-second", expires=10)
+    with database() as conn:
+        for identity in (first, second):
+            insert_task(conn, worker.scope.consumer, identity)
+    with database() as lock:
+        lock.execute(
+            "UPDATE v2_strategy_tasks SET next_attempt_at=clock_timestamp()-interval '1 second' "
+            "WHERE signal_id=%s",
+            (first,),
+        )
+        with ThreadPoolExecutor(1) as pool:
+            result = pool.submit(
+                lambda: bounded_scheduler(worker).run_once(1, hot_only=True)
+            ).result(timeout=5)
+            assert result == {second: "IGNORED"}
+    assert bounded_scheduler(worker).run_once(1, hot_only=True) == {first: "IGNORED"}
+
+
+@pytest.mark.parametrize("change", ["leased", "completed"])
+def test_typed_claim_canonical_version_change_cannot_steal_or_reopen(database, change):
+    worker = ignored_worker(lambda: bounded_connection(database))
+    signal_id = scheduler_signal(database, "typed-version-" + change)
+    with database() as conn:
+        insert_task(conn, worker.scope.consumer, signal_id)
+    with database() as lock:
+        if change == "leased":
+            lock.execute(
+                "UPDATE v2_strategy_tasks SET lease_token=%s,"
+                "lease_until=clock_timestamp()+interval '1 hour' WHERE signal_id=%s",
+                (str(uuid4()), signal_id),
+            )
+        else:
+            lock.execute(
+                "UPDATE v2_strategy_tasks SET completed_at=clock_timestamp() WHERE signal_id=%s",
+                (signal_id,),
+            )
+        # The other snapshot still sees the old ctid/version. SKIP LOCKED must
+        # not steal the task, and the next statement must read its new version.
+        with ThreadPoolExecutor(1) as pool:
+            result = pool.submit(
+                lambda: bounded_scheduler(worker).run_once(1, hot_only=True)
+            ).result(timeout=5)
+            assert result == {}
+    assert bounded_scheduler(worker).run_once(1, hot_only=True) == {}
+    with database() as conn:
+        assert conn.execute(
+            "SELECT attempts FROM v2_strategy_tasks WHERE signal_id=%s", (signal_id,)
+        ).fetchone() == (0,)
+        if change == "leased":
+            conn.execute(
+                "UPDATE v2_strategy_tasks SET lease_until=clock_timestamp()-interval '1 second' "
+                "WHERE signal_id=%s",
+                (signal_id,),
+            )
+    if change == "leased":
+        assert bounded_scheduler(worker).run_once(1, hot_only=True) == {
+            signal_id: "IGNORED"
+        }
+
+
+def test_typed_claim_failure_keeps_original_error_and_redacts_diagnostics(capsys):
+    diagnostics = {"failures": [], "stage": "CLAIM"}
+    error = psycopg.errors.QueryCanceled("PRIVATE_SQL_AND_PASSWORD")
+    with (
+        pytest.raises(psycopg.errors.QueryCanceled) as raised,
+        StrategyScheduler._claim_attempt(diagnostics, True),
+    ):
+        raise error
+    assert raised.value is error
+    assert diagnostics["failures"] == [
+        {
+            "component": "typed-entry-claim",
+            "stage": "CLAIM",
+            "error_code": "QueryCanceled",
+            "sqlstate": "57014",
+        }
+    ]
+    assert "PRIVATE_SQL_AND_PASSWORD" not in capsys.readouterr().out

@@ -4,6 +4,7 @@ Leases reduce duplicate pure evaluation, not guarantee exactly-once execution.
 StrategyWorker's immutable decision and idempotent admission are the authority.
 """
 
+import json
 import re
 import time
 from contextlib import contextmanager
@@ -12,9 +13,12 @@ from dataclasses import asdict
 from uuid import uuid4
 
 from v2_core.ready_queue import (
+    BOUNDED_TASKS_CTE,
+    BOUNDED_TASKS_SOURCE,
     READY_COMPLETION_CHECK,
     READY_CTE,
     READY_SOURCE,
+    bounded_claim_page,
     queue_mode,
 )
 
@@ -246,6 +250,37 @@ class StrategyScheduler:
             report["phase_elapsed_ms"] = max(
                 0, round((finished - phase_started) * 1000)
             )
+
+    @staticmethod
+    @contextmanager
+    def _claim_attempt(diagnostics, enabled):
+        try:
+            yield
+        except Exception as exc:
+            if enabled:
+                known = {
+                    "QueryCanceled",
+                    "LockNotAvailable",
+                    "DeadlockDetected",
+                    "SerializationFailure",
+                    "UndefinedTable",
+                    "InsufficientPrivilege",
+                }
+                name = type(exc).__name__
+                failure = {
+                    "component": "typed-entry-claim",
+                    "stage": "CLAIM",
+                    "error_code": name if name in known else "CLAIM_UNAVAILABLE",
+                }
+                state = getattr(exc, "sqlstate", None)
+                if type(state) is str and re.fullmatch(r"[A-Z0-9]{5}", state):
+                    failure["sqlstate"] = state
+                diagnostics["failures"].append(failure)
+                try:
+                    print(json.dumps(failure, separators=(",", ":")), flush=True)
+                except Exception:  # noqa: BLE001,S110 - preserve the real claim failure
+                    pass
+            raise
 
     def _review_pending_once(
         self,
@@ -844,10 +879,21 @@ class StrategyScheduler:
             return results
         mode, mode_reason = queue_mode(self._connect)
         diagnostics["queue_source"] = {"mode": mode, "reason": mode_reason}
-        ready_cte = READY_CTE if mode == "READY" else ""
-        task_source = READY_SOURCE if mode == "READY" else "v2_strategy_tasks t"
+        bounded_claims = getattr(self, "bounded_claims", False) is True
+        ready_cte = (
+            BOUNDED_TASKS_CTE
+            if bounded_claims
+            else (READY_CTE if mode == "READY" else "")
+        )
+        task_source = (
+            BOUNDED_TASKS_SOURCE
+            if bounded_claims
+            else (READY_SOURCE if mode == "READY" else "v2_strategy_tasks t")
+        )
         completion_check = (
-            READY_COMPLETION_CHECK if mode == "READY" else "t.completed_at IS NULL"
+            READY_COMPLETION_CHECK
+            if mode == "READY" and not bounded_claims
+            else "t.completed_at IS NULL"
         )
         for _ in range(limit):
             if drain_requested(stop_requested):
@@ -861,22 +907,65 @@ class StrategyScheduler:
             claimed_at = time.perf_counter()
             # Claim just before execution, not an entire batch whose leases can
             # expire while preceding callbacks are running.
-            with self._connect() as conn:
+            with (
+                self._claim_attempt(diagnostics, bounded_claims),
+                self._connect() as conn,
+            ):
+                claim_page = (
+                    bounded_claim_page(
+                        conn,
+                        consumer=consumer,
+                        source=worker.source,
+                        environment=worker.scope.environment,
+                        now=worker.runtime._now(),
+                        mode=mode,
+                    )
+                    if bounded_claims
+                    else None
+                )
+                if claim_page is not None:
+                    diagnostics["claim_window"] = {
+                        key: claim_page[key]
+                        for key in ("live_scanned", "history_scanned")
+                    }
+                key_filter = "AND t.signal_id=q.signal_id " if bounded_claims else ""
+                physical_column = ",t.ctid AS task_tid" if bounded_claims else ""
+                update_locator = "AND t.ctid=due.task_tid" if bounded_claims else ""
+                lane_order = (
+                    "CASE WHEN t.signal_id=ANY(%s::uuid[]) THEN 0 ELSE 1 END,"
+                    if bounded_claims
+                    else ""
+                )
+                decision_member = (
+                    "(SELECT d.signal_id FROM v2_strategy_decisions d "
+                    "WHERE d.consumer=%s AND d.signal_id>=t.signal_id "
+                    "ORDER BY d.signal_id LIMIT 1)=t.signal_id"
+                    if bounded_claims
+                    else "EXISTS (SELECT 1 FROM v2_strategy_decisions d "
+                    "WHERE d.consumer=%s AND d.signal_id=t.signal_id)"
+                )
+                decision_priority = (
+                    "(SELECT d.signal_id FROM v2_strategy_decisions d "
+                    "WHERE d.consumer=t.consumer AND d.signal_id>=t.signal_id "
+                    "ORDER BY d.signal_id LIMIT 1)=t.signal_id"
+                    if bounded_claims
+                    else "EXISTS (SELECT 1 FROM v2_strategy_decisions d "
+                    "WHERE d.consumer=t.consumer AND d.signal_id=t.signal_id)"
+                )
                 row = conn.execute(
                     f"""WITH {ready_cte} due AS (
-                    SELECT t.signal_id FROM {task_source}
+                    SELECT t.signal_id{physical_column} FROM {task_source}
                     JOIN v2_inbound_signals s ON s.signal_id=t.signal_id
                     WHERE t.consumer=%s AND s.source=%s AND s.environment=%s
+                    {key_filter}
                     AND ({completion_check}) AND t.next_attempt_at<=clock_timestamp()
                     AND (t.lease_until IS NULL OR t.lease_until<clock_timestamp())
                     AND NOT (t.signal_id=ANY(%s::uuid[]))
                     AND (%s OR s.snapshot->>'signal'=ANY(%s::text[])
                         OR t.error_code IS NOT NULL
-                        OR EXISTS (SELECT 1 FROM v2_strategy_decisions d
-                            WHERE d.consumer=%s AND d.signal_id=t.signal_id))
-                    ORDER BY CASE
-                        WHEN EXISTS (SELECT 1 FROM v2_strategy_decisions d
-                            WHERE d.consumer=t.consumer AND d.signal_id=t.signal_id) THEN 0
+                        OR {decision_member})
+                    ORDER BY {lane_order} CASE
+                        WHEN {decision_priority} THEN 0
                         WHEN (s.snapshot->>'observed_at')::bigint<=%s
                             AND (s.snapshot->>'expires_at_ms')::bigint>%s
                             THEN CASE WHEN t.error_code=ANY(%s::text[]) THEN 1 ELSE 2 END
@@ -887,9 +976,14 @@ class StrategyScheduler:
                     UPDATE v2_strategy_tasks t SET attempts=attempts+1,lease_token=%s,
                     lease_until=clock_timestamp()+%s*interval '1 second'
                     FROM due WHERE t.consumer=%s AND t.signal_id=due.signal_id
+                    {update_locator}
                     RETURNING t.signal_id::text,t.attempts,t.error_code""",
                     (
-                        *((consumer,) if mode == "READY" else ()),
+                        *(
+                            (claim_page["signal_ids"], consumer)
+                            if bounded_claims
+                            else ((consumer,) if mode == "READY" else ())
+                        ),
                         consumer,
                         worker.source,
                         worker.scope.environment,
@@ -897,6 +991,7 @@ class StrategyScheduler:
                         not hot_only or self.actionable_events is None,
                         list(self.actionable_events or ()),
                         consumer,
+                        *((claim_page["preferred_ids"],) if bounded_claims else ()),
                         worker.runtime._now(),
                         worker.runtime._now(),
                         sorted(JEV_CONTINUATION_CODES),
@@ -908,7 +1003,9 @@ class StrategyScheduler:
                 ).fetchone()
             metrics["claim_ms"] += (time.perf_counter() - claimed_at) * 1000
             if row is None:
-                diagnostics["stop_reason"] = "NO_DUE_TASK"
+                diagnostics["stop_reason"] = (
+                    "NO_DUE_TASK_IN_WINDOW" if bounded_claims else "NO_DUE_TASK"
+                )
                 break
             signal_id, attempt, previous_error = row
             error = None

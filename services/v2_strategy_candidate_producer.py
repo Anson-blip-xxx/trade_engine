@@ -112,7 +112,7 @@ def _rules(row, target):
 class CandidateProducer:
     """Explicit server ports, no route auto-activation and no venue write port.
 
-    ``market_reader.read(symbol, closed_at_ms=...)`` returns closed bar facts.
+    ``market_reader.read_latest(...)`` returns fresh, actually closed bar facts.
     ``account_reader(state, deployment, frame)`` returns StrategySizingFacts.
     ``execution_reader(plan)`` returns the existing plan-bound safety context.
     New UNKNOWN/NO_SETUP/NO_BUDGET observations are not fake terminal receipts;
@@ -133,19 +133,22 @@ class CandidateProducer:
         stop,
         guard=None,
         store_factory=StrategyEntryStore,
+        market_max_age_ms=90000,
     ):
         if (
             not callable(connect)
             or type(binding) is not ManagementBinding
             or type(registry) is not StrategyRegistry
             or source not in {"s2", "s3", "tv_bridge", "quant"}
-            or not callable(getattr(market_reader, "read", None))
+            or not callable(getattr(market_reader, "read_latest", None))
             or not callable(account_reader)
             or not callable(execution_reader)
             or not callable(getattr(stop, "is_set", None))
             or not callable(store_factory)
         ):
             raise TypeError("STRATEGY_PRODUCER_PORTS_REQUIRED")
+        if type(market_max_age_ms) is not int or not 1 <= market_max_age_ms <= 90000:
+            raise ValueError("STRATEGY_PRODUCER_MARKET_AGE_INVALID")
         strategy_identifier(instance_id)
         self.connect, self.binding, self.registry = connect, binding, registry
         self.instance_id, self.source, self.stop = instance_id, source, stop
@@ -161,6 +164,7 @@ class CandidateProducer:
         )
         self.store_factory = store_factory
         self.store = store_factory(connect)
+        self.market_max_age_ms = market_max_age_ms
 
     @contextmanager
     def _read_connection(self):
@@ -237,13 +241,16 @@ class CandidateProducer:
             config["catalog_max_age_ms"]
         )
         rules = _rules(catalog["contracts"].get(snapshot["symbol"]), snapshot["symbol"])
-        frame = self.market.read(
-            snapshot["symbol"], closed_at_ms=state.now_ms // 60000 * 60000
+        frame = self.market.read_latest(
+            snapshot["symbol"],
+            closed_at_ms=state.now_ms // 60000 * 60000,
+            not_before_ms=snapshot["observed_at"],
+            max_age_ms=self.market_max_age_ms,
         )
         if type(frame) is not ClosedMarketBars or (
             frame.symbol != snapshot["symbol"]
             or frame.environment != state.environment
-            or frame.closed_at_ms != state.now_ms // 60000 * 60000
+            or frame.closed_at_ms > state.now_ms // 60000 * 60000
         ):
             raise ValueError("STRATEGY_PRODUCER_MARKET_SCOPE_MISMATCH")
         latest = self._state(identity)
@@ -255,6 +262,8 @@ class CandidateProducer:
             return self._deferred(identity, "STRATEGY_PRODUCER_SIGNAL_NOT_CURRENT")
         if frame.closed_at_ms < snapshot["observed_at"]:
             return self._deferred(identity, "STRATEGY_PRODUCER_WAIT_CLOSED_MINUTE")
+        if not 0 <= latest.now_ms - frame.closed_at_ms < self.market_max_age_ms:
+            return self._deferred(identity, "STRATEGY_PRODUCER_MARKET_STALE")
         initial = build_candidate(
             frame.bars,
             symbol=frame.symbol,
@@ -287,6 +296,8 @@ class CandidateProducer:
             return self._deferred(identity, "STRATEGY_PRODUCER_SIGNAL_NOT_CURRENT")
         if not 0 <= now - catalog["observed_at_ms"] <= config["catalog_max_age_ms"]:
             raise ValueError("CONTRACT_CATALOG_STALE")
+        if not 0 <= now - frame.closed_at_ms < self.market_max_age_ms:
+            return self._deferred(identity, "STRATEGY_PRODUCER_MARKET_STALE")
         decision = build_candidate(
             frame.bars,
             symbol=frame.symbol,
@@ -313,6 +324,7 @@ class CandidateProducer:
             now + sizing_policy.entry_ttl_ms,
             now + builder_policy.max_decision_delay_ms + 1,
             frame.available_at_ms + builder_policy.max_decision_delay_ms + 1,
+            frame.closed_at_ms + self.market_max_age_ms,
             decision.structure["last_closed_at_ms"]
             + builder_policy.max_structure_age_ms
             + 1,

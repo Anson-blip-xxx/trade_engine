@@ -1,6 +1,7 @@
 """Isolated PG bridge acceptance; synthetic facts, no venue sockets or writes."""
 
 import json
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from threading import Event
@@ -109,8 +110,10 @@ def scene(fenced, *, side="BUY", source="tv_bridge", builder_policy=None):
     Catalog(fenced.admin, "SANDBOX", lambda: now(fenced.admin)).save({"symbols": [row]})
     calls = []
 
-    def market(target, *, closed_at_ms):
+    def market(target, *, closed_at_ms, not_before_ms, max_age_ms):
         calls.append("market")
+        assert not_before_ms == snapshot["observed_at"]
+        assert 1 <= max_age_ms <= 90000
         completed = closed_at_ms // 900000 * 900000
         rows = bars(side=side)
         offset = completed - len(rows) * 60000
@@ -148,7 +151,7 @@ def scene(fenced, *, side="BUY", source="tv_bridge", builder_policy=None):
         registry=financial.REGISTRY,
         instance_id=deployment.instance_id,
         source=source,
-        market_reader=SimpleNamespace(read=market),
+        market_reader=SimpleNamespace(read_latest=market),
         account_reader=account,
         execution_reader=execution,
         stop=Event(),
@@ -178,6 +181,116 @@ def consume(fenced, selected):
         stop=Event(),
         clock_ms=financial.now,
     )
+
+
+def pinned_scene(fenced, monkeypatch):
+    """Isolated future QA clock, ten seconds after the second minute of a 15m bar."""
+    from services.v2_strategy_entry_job import entry_transaction
+    from tests.v2_core.test_v2_strategy_prepare import at_database_time
+    from v2_core.strategy_entry_store import StrategyEntryStore
+
+    tick = (now(fenced.admin) // 900000 + 1) * 900000 + 70000
+    monkeypatch.setattr(sys.modules[__name__], "now", lambda _connect: tick)
+    selected = scene(fenced)
+    producer = selected.producer
+    producer.connect = at_database_time(fenced.admin, tick)
+    producer.store = StrategyEntryStore(producer.connect)
+    producer.write = entry_transaction(
+        producer.connect,
+        binding=producer.binding,
+        guard=producer.guard,
+        stop=producer.stop,
+    )
+    return selected, tick
+
+
+def test_fresh_previous_close_is_used_without_relabeling_and_bounds_expiry(
+    fenced, monkeypatch
+):
+    selected, tick = pinned_scene(fenced, monkeypatch)
+    original_read = selected.producer.market.read_latest
+    frames = []
+
+    def latest(target, **kwargs):
+        kwargs["closed_at_ms"] -= 60000
+        frame = original_read(target, **kwargs)
+        frames.append(frame)
+        return frame
+
+    selected.producer.market.read_latest = latest
+    assert selected.producer.prepare(selected.identity)["status"] == "FROZEN"
+    assert frames[0].closed_at_ms == tick // 60000 * 60000 - 60000
+    assert frames[0].available_at_ms == tick
+    assert candidate(selected).expires_at_ms <= frames[0].closed_at_ms + 90000
+    assert selected.calls == ["market", "account", "execution"]
+
+
+def test_latest_reader_cannot_supply_bars_predating_trigger(fenced, monkeypatch):
+    selected, _ = pinned_scene(fenced, monkeypatch)
+    original_read = selected.producer.market.read_latest
+
+    def older(target, **kwargs):
+        kwargs["closed_at_ms"] -= 120000
+        return original_read(target, **kwargs)
+
+    selected.producer.market.read_latest = older
+    result = selected.producer.prepare(selected.identity)
+    assert result["reason"] == "STRATEGY_PRODUCER_WAIT_CLOSED_MINUTE"
+    assert candidate(selected) is None
+    assert selected.calls == ["market"]
+
+
+def test_account_io_cannot_freeze_expired_latest_close(fenced, monkeypatch):
+    selected, tick = pinned_scene(fenced, monkeypatch)
+    original_read = selected.producer.market.read_latest
+    original_account = selected.producer.account
+    original_state = selected.producer._state
+    elapsed = [False]
+
+    def latest(target, **kwargs):
+        kwargs["closed_at_ms"] -= 60000
+        return original_read(target, **kwargs)
+
+    def account(*args):
+        facts = original_account(*args)
+        elapsed[0] = True
+        return facts
+
+    selected.producer.market.read_latest = latest
+    selected.producer.account = account
+    selected.producer._state = lambda identity: replace(
+        original_state(identity), now_ms=tick + (20000 if elapsed[0] else 0)
+    )
+    result = selected.producer.prepare(selected.identity)
+    assert result["reason"] == "STRATEGY_PRODUCER_MARKET_STALE"
+    assert candidate(selected) is None
+    assert selected.calls == ["market", "account"]
+
+
+def test_execution_io_cannot_outlive_latest_close_expiry(fenced, monkeypatch):
+    selected, tick = pinned_scene(fenced, monkeypatch)
+    original_read = selected.producer.market.read_latest
+    original_state = selected.producer._state
+    elapsed = [False]
+
+    def latest(target, **kwargs):
+        kwargs["closed_at_ms"] -= 60000
+        return original_read(target, **kwargs)
+
+    def execution(plan):
+        selected.calls.append("execution")
+        elapsed[0] = True
+        return safety(plan)
+
+    selected.producer.market.read_latest = latest
+    selected.producer.execution = execution
+    selected.producer._state = lambda identity: replace(
+        original_state(identity), now_ms=tick + (20000 if elapsed[0] else 0)
+    )
+    result = selected.producer.prepare(selected.identity)
+    assert result["reason"] == "STRATEGY_PRODUCER_FACTS_EXPIRED"
+    assert candidate(selected) is None
+    assert selected.calls == ["market", "account", "execution"]
 
 
 @pytest.mark.parametrize("side", ["BUY", "SELL"])
@@ -252,7 +365,7 @@ def test_non_candidates_do_not_invent_terminal_receipts(fenced, mode):
         builder_policy=policy(min_volume_ratio="100") if mode == "no_setup" else None,
     )
     if mode == "unknown":
-        read = selected.producer.market.read
+        read = selected.producer.market.read_latest
 
         def missing(*args, **kwargs):
             frame = read(*args, **kwargs)
@@ -263,7 +376,7 @@ def test_non_candidates_do_not_invent_terminal_receipts(fenced, mode):
                 ),
             )
 
-        selected.producer.market.read = missing
+        selected.producer.market.read_latest = missing
     if mode == "no_budget":
         account = selected.producer.account
         selected.producer.account = lambda *args: replace(
@@ -525,7 +638,7 @@ def test_fact_io_holds_no_route_or_account_locks(fenced):
     from v2_core.account_risk import _lock
 
     selected = scene(fenced)
-    read = selected.producer.market.read
+    read = selected.producer.market.read_latest
 
     def probe(*args, **kwargs):
         route_update(fenced, "SET phase='DRAINING'")
@@ -535,7 +648,7 @@ def test_fact_io_holds_no_route_or_account_locks(fenced):
         route_update(fenced, "SET phase='ACTIVE'")
         return read(*args, **kwargs)
 
-    selected.producer.market.read = probe
+    selected.producer.market.read_latest = probe
     assert selected.producer.prepare(selected.identity)["status"] == "FROZEN"
 
 

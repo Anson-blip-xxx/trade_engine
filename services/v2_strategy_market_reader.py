@@ -228,6 +228,38 @@ class ClosedMarketReader:
         return requested
 
     def read(self, symbol, *, closed_at_ms, minutes=1440):
+        """Read the exact requested window, including risk provenance callers."""
+        return self._read(symbol, closed_at_ms=closed_at_ms, minutes=minutes)
+
+    def read_latest(
+        self, symbol, *, closed_at_ms, not_before_ms, max_age_ms, minutes=1440
+    ):
+        """Use the latest archived close, never older than signal or freshness.
+
+        The existing 90-second execution-reference ceiling is a hard upper
+        bound. One bounded query can include at most one extra leading minute.
+        Only an absent trailing minute may shift the window: a hole or conflict
+        inside the latest window is unknown, not permission to search backward.
+        """
+        milliseconds(not_before_ms)
+        _bounded_int(max_age_ms, 1, 90000)
+        return self._read(
+            symbol,
+            closed_at_ms=closed_at_ms,
+            minutes=minutes,
+            not_before_ms=not_before_ms,
+            max_age_ms=max_age_ms,
+        )
+
+    def _read(
+        self,
+        symbol,
+        *,
+        closed_at_ms,
+        minutes,
+        not_before_ms=None,
+        max_age_ms=None,
+    ):
         settings = self._check_client()
         validate_symbol(symbol)
         milliseconds(closed_at_ms)
@@ -241,6 +273,16 @@ class ClosedMarketReader:
             or minutes > self.max_raw_rows
         ):
             raise ValueError("CANDLE_ARCHIVE_SCOPE")
+        if max_age_ms is not None:
+            # Age is exclusive, matching SharedRiskReference. Round the lower
+            # bound UP, so a timestamp between minutes never admits an older bar.
+            earliest = max(started - max_age_ms + 1, not_before_ms)
+            earliest = (earliest + MINUTE - 1) // MINUTE * MINUTE
+            if earliest > closed_at_ms:
+                raise ValueError("CANDLE_HISTORY_INCOMPLETE")
+            start = earliest - minutes * MINUTE
+            if start < 0 or (closed_at_ms - start) // MINUTE > self.max_raw_rows:
+                raise ValueError("CANDLE_ARCHIVE_SCOPE")
         try:
             rows = self.client.query(
                 "SELECT environment,symbol,open_ms,payload,content_digest "
@@ -302,6 +344,20 @@ class ClosedMarketReader:
             ):
                 raise ValueError("CANDLE_ARCHIVE_SCOPE")
             found[opened] = (payload, bar)
+        if max_age_ms is not None and found:
+            latest = max(found) + MINUTE
+            if latest < not_before_ms or not 0 <= available - latest < max_age_ms:
+                raise ValueError("CANDLE_ARCHIVE_STALE")
+            closed_at_ms = latest
+            start = closed_at_ms - minutes * MINUTE
+            # Even the one optional leading row must have valid OHLCV. Its raw
+            # digest and duplicate conflicts were already checked above.
+            for opened, (_, bar) in found.items():
+                if opened < start:
+                    _validate_bars([bar], opened + MINUTE)
+            found = {
+                opened: value for opened, value in found.items() if opened >= start
+            }
         if len(found) != minutes:
             raise ValueError("CANDLE_HISTORY_INCOMPLETE")
         bars = [found[opened][1] for opened in sorted(found)]

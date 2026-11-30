@@ -114,7 +114,10 @@ class Signals:
         with self._connect() as conn:
             if (
                 conn.execute(
-                    "SELECT 1 FROM v2_inbound_signals WHERE signal_id=%s FOR UPDATE",
+                    # Serialize outcome writers without blocking an unrelated
+                    # task INSERT's FK KEY SHARE. The immutable signal key is
+                    # not changed here. Stronger locks held by callers remain.
+                    "SELECT 1 FROM v2_inbound_signals WHERE signal_id=%s FOR NO KEY UPDATE",
                     (signal_id,),
                 ).fetchone()
                 is None

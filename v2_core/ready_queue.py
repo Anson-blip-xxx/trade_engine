@@ -63,3 +63,89 @@ READY_SOURCE = """candidate_keys q JOIN v2_strategy_tasks t
 # rechecks the canonical row after a concurrent change and keeps this final
 # point lookup from turning into a scan of the historical partial due index.
 READY_COMPLETION_CHECK = "t.completed_at IS NOT DISTINCT FROM q.completed_at"
+
+# The range + ordered LIMIT guarantees a composite-PK seek even when stale
+# per-consumer statistics would turn UUID equality/ANY into a whole-consumer
+# index scan. Nearest successor is not membership: equality below is essential.
+# The physical locator exists only inside this *one SQL statement*. It is never
+# stored or reused as identity; final canonical predicates/locks remain required.
+BOUNDED_TASKS_CTE = """bounded_tasks AS MATERIALIZED (
+    SELECT p.signal_id,t.ctid AS task_tid FROM unnest(%s::uuid[]) p(signal_id)
+    CROSS JOIN LATERAL (
+        SELECT task.signal_id,task.ctid FROM v2_strategy_tasks task
+        WHERE task.consumer=%s AND task.signal_id>=p.signal_id
+        ORDER BY task.signal_id LIMIT 1) t
+    WHERE t.signal_id=p.signal_id),"""
+BOUNDED_TASKS_SOURCE = "bounded_tasks q JOIN v2_strategy_tasks t ON t.ctid=q.task_tid"
+
+
+def bounded_claim_page(conn, *, consumer, source, environment, now, mode, size=100):
+    """Two independent seek windows; cursors are hints, never task authority.
+
+    The live lane prevents an old, large ready set from delaying current input.
+    The UUID lane revisits retries, lease releases and late commits on wrap.
+    Every page is physically limited *before* due/source checks and ranking.
+    Alternating preference reserves progress for both lanes. The caller must
+    recheck and lock canonical tasks; this function does not acquire a lease.
+    Cursor writes share the caller's claim transaction and therefore roll back
+    on any failed claim, without acknowledging or skipping business work.
+    """
+    if (
+        mode not in {"READY", "CANONICAL"}
+        or type(size) is not int
+        or not 1 <= size <= 200
+        or type(now) is not int
+        or now < 0
+    ):
+        raise ValueError("BOUNDED_CLAIM_PAGE_REQUIRED")
+    key = (consumer, source, environment)
+    conn.execute(
+        "INSERT INTO v2_strategy_claim_cursors(consumer,source,environment) "
+        "VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",
+        key,
+    )
+    expiry, live_id, ready_id, prefer_history = conn.execute(
+        "SELECT live_expiry_ms,live_signal_id,ready_signal_id,prefer_history "
+        "FROM v2_strategy_claim_cursors "
+        "WHERE (consumer,source,environment)=(%s,%s,%s) FOR UPDATE",
+        key,
+    ).fetchone()
+    # A seek cursor behind the moving current-time boundary has no value.
+    live_after = expiry is not None and expiry > now
+    live = conn.execute(
+        "SELECT signal_id,((snapshot->>'expires_at_ms')::bigint) AS expiry "
+        "FROM v2_inbound_signals WHERE source=%s AND environment=%s "
+        "AND ((snapshot->>'expires_at_ms')::bigint)>%s "
+        + (
+            "AND (((snapshot->>'expires_at_ms')::bigint),signal_id)>(%s,%s::uuid) "
+            if live_after
+            else ""
+        )
+        + "ORDER BY ((snapshot->>'expires_at_ms')::bigint),signal_id LIMIT %s",
+        (source, environment, now, *((expiry, live_id) if live_after else ()), size),
+    ).fetchall()
+    # If the projection is unavailable, scan canonical identities with the same
+    # physical bound, filtering completed tasks only in the final lease query.
+    relation = "v2_strategy_ready" if mode == "READY" else "v2_strategy_tasks"
+    history = conn.execute(
+        f"SELECT signal_id FROM {relation} WHERE consumer=%s "
+        + ("AND signal_id>%s::uuid " if ready_id is not None else "")
+        + "ORDER BY signal_id LIMIT %s",
+        (consumer, *((ready_id,) if ready_id is not None else ()), size),
+    ).fetchall()
+    next_live = (live[-1][1], live[-1][0]) if len(live) == size else (None, None)
+    next_ready = history[-1][0] if len(history) == size else None
+    conn.execute(
+        "UPDATE v2_strategy_claim_cursors SET live_expiry_ms=%s,live_signal_id=%s,"
+        "ready_signal_id=%s,prefer_history=%s,updated_at=clock_timestamp() "
+        "WHERE (consumer,source,environment)=(%s,%s,%s)",
+        (*next_live, next_ready, not prefer_history, *key),
+    )
+    live_ids = [row[0] for row in live]
+    history_ids = [row[0] for row in history]
+    return {
+        "signal_ids": list(dict.fromkeys(live_ids + history_ids)),
+        "preferred_ids": history_ids if prefer_history else live_ids,
+        "live_scanned": len(live),
+        "history_scanned": len(history),
+    }

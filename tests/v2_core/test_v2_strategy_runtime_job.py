@@ -124,6 +124,41 @@ def forbidden(*_, **__):
     pytest.fail("pure test attempted an unauthorized external dependency")
 
 
+@pytest.mark.parametrize(
+    "configured,expected", [(60000, 60000), (90000, 90000), (180000, 90000)]
+)
+def test_real_producer_market_age_uses_existing_policy_with_reference_hard_ceiling(
+    monkeypatch, configured, expected
+):
+    from services import v2_strategy_account_facts as account_module
+    from services import v2_strategy_candidate_producer as producer_module
+
+    config = configuration(True)
+    db = Database()
+    guard = Guard(config.entry.binding, db)
+    monkeypatch.setattr(
+        module.MarketPolicy,
+        "read",
+        lambda *_args: module.MarketPolicy(context_max_age_ms=configured),
+    )
+    monkeypatch.setattr(
+        account_module, "SandboxStrategyAccountFacts", lambda *_a, **_kw: object()
+    )
+    monkeypatch.setattr(
+        producer_module, "CandidateProducer", lambda *_a, **kwargs: kwargs
+    )
+    captured, _ = module._real_producer(
+        forbidden,
+        config=config,
+        source="quant",
+        stop=threading.Event(),
+        guard=guard,
+        reader=object(),
+        private={"api_key": "qa", "api_secret": "qa"},
+    )
+    assert captured["market_max_age_ms"] == expected
+
+
 def test_history_diagnostic_exposes_stage_not_sensitive_payload(capsys):
     module._history_diagnostic(
         {

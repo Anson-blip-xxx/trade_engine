@@ -286,6 +286,9 @@ def run_entry_work(
             worker, context_provider=no_context, context_required=lambda _: False
         )
         if deployment_window:
+            # Explicit typed-only bounded claim windows; legacy schedulers keep
+            # their original ordering and projection/recovery contract.
+            queue.bounded_claims = True
             # Explicit typed-runtime subscription; generic callers retain their
             # original discovery/recovery contract. Hot discovery already uses
             # the stricter current expiry boundary, so is unchanged.

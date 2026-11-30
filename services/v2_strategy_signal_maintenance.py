@@ -272,6 +272,42 @@ class SignalMaintenance:
             "trading_health": "NOT_EVALUATED",
         }
 
+    def _finish_raw_task(self, conn, signal_id, receipt):
+        """Retire only a verified raw terminal, never an intent or a lease owner.
+
+        The caller has read the immutable proof through MaintainedEntryStore
+        while holding the signal NO KEY UPDATE lock and the MANAGE fence. A receipt alone,
+        source expiry alone, or a frozen candidate is not completion authority.
+        The ready projection follows the canonical task's transactional trigger.
+        """
+        if (receipt.outcome, receipt.reason) not in {
+            ("EXPIRED", RAW_EXPIRED),
+            ("IGNORED", RAW_ENDED),
+        }:
+            return
+        present = conn.execute(
+            "SELECT 1 FROM v2_strategy_tasks WHERE consumer=%s AND signal_id=%s",
+            (self.scope.consumer, signal_id),
+        ).fetchone()
+        if present is None:
+            conn.execute(
+                "INSERT INTO v2_strategy_tasks(consumer,signal_id,completed_at) "
+                "VALUES(%s,%s,clock_timestamp()) ON CONFLICT DO NOTHING",
+                (self.scope.consumer, signal_id),
+            )
+        # A live worker finishes its own token-guarded ACK. Do not wait on or
+        # steal another worker's row lock, and never rewrite completed history.
+        conn.execute(
+            "WITH idle AS (SELECT consumer,signal_id FROM v2_strategy_tasks "
+            "WHERE consumer=%s AND signal_id=%s AND completed_at IS NULL "
+            "AND (lease_until IS NULL OR lease_until<statement_timestamp()) "
+            "FOR UPDATE SKIP LOCKED) "
+            "UPDATE v2_strategy_tasks t SET completed_at=clock_timestamp(),"
+            "lease_token=NULL,lease_until=NULL,error_code=NULL FROM idle "
+            "WHERE t.consumer=idle.consumer AND t.signal_id=idle.signal_id",
+            (self.scope.consumer, signal_id),
+        )
+
     def maintain(self, signal_id):
         signal_id = self.store._identity(self.scope, self.source, signal_id)
         with self.transaction() as (conn, phase):
@@ -280,12 +316,16 @@ class SignalMaintenance:
                 scope=self.scope,
                 source=self.source,
                 signal_id=signal_id,
-                lock="UPDATE",
+                # Exclude other signal writers, but allow the discovery
+                # INSERT's FK KEY SHARE check. UPDATE here would deadlock
+                # against that INSERT when we retire its same task below.
+                lock="NO KEY UPDATE",
             )
             current = self.store.read(
                 conn, scope=self.scope, source=self.source, signal_id=signal_id
             )
             if current.receipt is not None:
+                self._finish_raw_task(conn, signal_id, current.receipt)
                 return self._result(
                     "RECOVERY_REQUIRED",
                     outcome=current.receipt.outcome,
@@ -354,6 +394,7 @@ class SignalMaintenance:
             ).receipt
             if verified is None or verified.outcome != cause[0]:
                 raise ValueError("STRATEGY_RAW_TERMINAL_NOT_PROVEN")
+            self._finish_raw_task(conn, signal_id, verified)
             return self._result(
                 cause[0], reason=cause[1], decision_id=verified.decision_id
             )
@@ -539,8 +580,10 @@ def run_signal_maintenance(
                     request=request, intent=intent, next_lane=next_lane, before=before
                 )
                 before = request, intent, next_lane
-                if lane == "signals" and row[2]:
-                    continue  # Verified recovery remains the typed worker's job.
+                # Revisit existing receipts through the verified reader too:
+                # an earlier maintenance commit may have left its task ready.
+                # Frozen candidates and INTENT receipts still return recovery
+                # required and are never marked complete by raw maintenance.
                 try:
                     result = (
                         port.maintain(identity)
@@ -549,6 +592,15 @@ def run_signal_maintenance(
                     )
                 except Exception as exc:  # noqa: BLE001 - isolate only one item
                     result = port._result("BLOCKED", reason=diagnostic_code(exc))
+                if (
+                    lane == "signals"
+                    and row[2]
+                    and result["status"] == "RECOVERY_REQUIRED"
+                ):
+                    # Preserve the sweep's result contract for existing work.
+                    # Verified raw receipts have now repaired stale ready state;
+                    # candidate/intent recovery still belongs to the worker.
+                    continue
                 results[lane][identity] = result
             if complete and lane == "signals" and type(rows) is HistoryPage:
                 # Source filtering may return no matches after a full physical

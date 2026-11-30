@@ -391,6 +391,147 @@ def test_maximum_window_is_oldest_first_and_builder_compatible():
     assert facts.bars[-1]["t"] == CLOSED - MINUTE
 
 
+def test_latest_complete_fresh_close_keeps_real_time_and_full_history():
+    rows = [row(CLOSED - offset * MINUTE) for offset in range(2, 1442)]
+    subject, client = reader(rows)
+    facts = subject.read_latest(
+        "BTCUSDT", closed_at_ms=CLOSED, not_before_ms=CLOSED - MINUTE, max_age_ms=90000
+    )
+    assert facts.closed_at_ms == CLOSED - MINUTE
+    assert facts.available_at_ms == CLOSED + 7
+    assert len(facts.bars) == 1440
+    assert facts.bars[0]["t"] == CLOSED - 1441 * MINUTE
+    assert facts.bars[-1]["t"] == CLOSED - 2 * MINUTE
+    assert len(client.calls) == 1
+    assert client.calls[0][1]["start"] == CLOSED - 1441 * MINUTE
+    assert client.calls[0][1]["end"] == CLOSED
+    assert "LIMIT" not in client.calls[0][0]
+
+
+def test_latest_current_close_wins_over_extra_leading_bar():
+    subject, _ = reader([row(CLOSED - offset * MINUTE) for offset in (1, 2, 3)])
+    facts = subject.read_latest(
+        "BTCUSDT",
+        closed_at_ms=CLOSED,
+        not_before_ms=CLOSED - MINUTE,
+        max_age_ms=90000,
+        minutes=2,
+    )
+    assert facts.closed_at_ms == CLOSED
+    assert [item["t"] for item in facts.bars] == [CLOSED - 2 * MINUTE, CLOSED - MINUTE]
+
+
+@pytest.mark.parametrize("offset", [1, 60000])
+def test_latest_cannot_predate_signal_even_by_one_millisecond(offset):
+    subject, _ = reader([row(CLOSED - 2 * MINUTE)])
+    with pytest.raises(ValueError, match="CANDLE_ARCHIVE_STALE"):
+        subject.read_latest(
+            "BTCUSDT",
+            closed_at_ms=CLOSED,
+            not_before_ms=CLOSED - MINUTE + offset,
+            max_age_ms=90000,
+            minutes=2,
+        )
+
+
+def test_latest_signal_after_closed_boundary_never_queries():
+    subject, client = reader([])
+    with pytest.raises(ValueError, match="CANDLE_HISTORY_INCOMPLETE"):
+        subject.read_latest(
+            "BTCUSDT",
+            closed_at_ms=CLOSED,
+            not_before_ms=CLOSED + 1,
+            max_age_ms=90000,
+        )
+    assert client.calls == []
+
+
+def test_latest_query_elapsed_time_can_expire_previously_fresh_close():
+    subject, _ = reader(
+        [row(CLOSED - 2 * MINUTE), row(CLOSED - 3 * MINUTE)],
+        times=(CLOSED + 29999, CLOSED + 30000),
+    )
+    with pytest.raises(ValueError, match="CANDLE_ARCHIVE_STALE"):
+        subject.read_latest(
+            "BTCUSDT",
+            closed_at_ms=CLOSED,
+            not_before_ms=CLOSED - MINUTE,
+            max_age_ms=90000,
+            minutes=2,
+        )
+
+
+def test_latest_internal_gap_does_not_fall_back_to_an_older_window():
+    subject, _ = reader([row(CLOSED - offset * MINUTE) for offset in (1, 3, 4)])
+    with pytest.raises(ValueError, match="CANDLE_HISTORY_INCOMPLETE"):
+        subject.read_latest(
+            "BTCUSDT",
+            closed_at_ms=CLOSED,
+            not_before_ms=CLOSED - MINUTE,
+            max_age_ms=90000,
+            minutes=3,
+        )
+
+
+@pytest.mark.parametrize("offset", [1, 3])
+def test_latest_conflict_including_optional_leading_row_remains_unknown(offset):
+    rows = [row(CLOSED - index * MINUTE) for index in (1, 2, 3)]
+    rows.append(row(CLOSED - offset * MINUTE, c="10.7"))
+    subject, _ = reader(rows)
+    with pytest.raises(ValueError, match="CANDLE_ARCHIVE_CONFLICT"):
+        subject.read_latest(
+            "BTCUSDT",
+            closed_at_ms=CLOSED,
+            not_before_ms=CLOSED - MINUTE,
+            max_age_ms=90000,
+            minutes=2,
+        )
+
+
+def test_latest_invalid_optional_leading_bar_is_not_silently_dropped():
+    subject, _ = reader(
+        [
+            row(CLOSED - MINUTE),
+            row(CLOSED - 2 * MINUTE),
+            row(CLOSED - 3 * MINUTE, c="50"),
+        ]
+    )
+    with pytest.raises(ValueError, match="CANDLE_ARCHIVE_BAR_INVALID"):
+        subject.read_latest(
+            "BTCUSDT",
+            closed_at_ms=CLOSED,
+            not_before_ms=CLOSED - MINUTE,
+            max_age_ms=90000,
+            minutes=2,
+        )
+
+
+@pytest.mark.parametrize("age", [True, 0, 90001, 90000.0, "90000"])
+def test_latest_age_cannot_expand_existing_reference_limit(age):
+    subject, client = reader([])
+    with pytest.raises(ValueError, match="CANDLE_READ_LIMIT_INVALID"):
+        subject.read_latest(
+            "BTCUSDT",
+            closed_at_ms=CLOSED,
+            not_before_ms=CLOSED - MINUTE,
+            max_age_ms=age,
+        )
+    assert client.calls == []
+
+
+def test_latest_extra_minute_counts_toward_server_row_budget():
+    subject, client = reader([], max_raw_rows=2)
+    with pytest.raises(ValueError, match="CANDLE_ARCHIVE_SCOPE"):
+        subject.read_latest(
+            "BTCUSDT",
+            closed_at_ms=CLOSED,
+            not_before_ms=CLOSED - MINUTE,
+            max_age_ms=90000,
+            minutes=2,
+        )
+    assert client.calls == []
+
+
 @pytest.mark.parametrize(
     "changes",
     [
