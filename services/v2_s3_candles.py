@@ -4,12 +4,13 @@ No credentials, network client, business files or implicit daemon. A source port
 must supply immutable, environment-bound batches and replay until acknowledged.
 """
 
+import json
 import math
 from decimal import Decimal, InvalidOperation
 
 from s3.core import build_window_features, ema
 from services.v2_market_publishers import feature_values
-from v2_core.evidence import canonical, digest
+from v2_core.evidence import digest
 from v2_core.ingress import milliseconds, symbol
 
 WINDOWS = (("15m", 15), ("1h", 60), ("4h", 240), ("24h", 1440))
@@ -81,6 +82,21 @@ def build_frame(batch, *, environment, feature_version=VERSION):
         if not isinstance(bars, list) or len(bars) != 1440:
             raise ValueError("full 24-hour one-minute history required")
         normalized, numeric = [], []
+        amount_cache = {}
+
+        def parsed_amount(value, *, positive, _cache=amount_cache):
+            # Only an ordinary, bounded str/int may be used as a cache key.
+            # Keep the original rejection/exception path for everything else,
+            # including bools, unhashable objects and numeric subclasses.
+            if type(value) not in (str, int) or len(str(value)) > 80:
+                return amount(value, positive=positive)
+            key = (type(value), value, positive)
+            parsed = _cache.get(key)
+            if parsed is None:
+                parsed = amount(value, positive=positive)
+                _cache[key] = parsed
+            return parsed
+
         for index, bar in enumerate(bars):
             if not isinstance(bar, dict) or set(bar) != {
                 "t",
@@ -98,7 +114,7 @@ def build_frame(batch, *, environment, feature_version=VERSION):
                     "candles must be contiguous closed minutes newest first"
                 )
             values = {
-                key: amount(bar[key], positive=key in ("o", "h", "l", "c"))
+                key: parsed_amount(bar[key], positive=key in ("o", "h", "l", "c"))
                 for key in ("o", "h", "l", "c", "v", "tbv")
             }
             prices = {key: pair[1] for key, pair in values.items()}
@@ -114,7 +130,13 @@ def build_frame(batch, *, environment, feature_version=VERSION):
             numeric.append(
                 {"t": opened, **{key: float(pair[1]) for key, pair in values.items()}}
             )
-        encoded = canonical({"bars": normalized})
+        # Every key is fixed above and every value is an already validated
+        # integer timestamp or normalized decimal string. Use the exact
+        # canonical serializer without recursively revalidating 1440 rows;
+        # generic evidence ingestion still keeps its full credential/type gate.
+        encoded = json.dumps(
+            {"bars": normalized}, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
         total_bytes += len(encoded.encode())
         if total_bytes > 8_000_000:
             raise ValueError("candle batch exceeds input budget")
