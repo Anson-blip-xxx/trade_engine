@@ -263,7 +263,7 @@ class IncrementalCandles:
 
 
 def select_batch(universe, heads, *, observed, now, policy, urgent, movers):
-    """Fair background slots are reserved even during a permanent TV flood."""
+    """Preserve urgent/background shares; age expired data ahead of hot movers."""
     eligible = [
         s
         for s in universe
@@ -273,8 +273,25 @@ def select_batch(universe, heads, *, observed, now, policy, urgent, movers):
     eligible.sort(key=lambda s: (heads.get(s, {}).get("attempted", 0), s))
     background = eligible[: policy.background_slots]
     remaining = set(eligible) - set(background)
+    # A hot mover is useful only while the rest of the market remains visible.
+    # Repeated new minutes must not keep a stale tail behind the same hot list.
+    # Age facts, not attempts: a recent failed attempt cannot renew freshness.
+    # Eligibility above still enforces retry delay and no same-minute reread.
+    overdue = sorted(
+        (
+            target
+            for target in remaining
+            if now - heads.get(target, {}).get("observed", 0)
+            >= policy.context_max_age_ms
+        ),
+        key=lambda target: (
+            heads.get(target, {}).get("observed", 0),
+            heads.get(target, {}).get("attempted", 0),
+            target,
+        ),
+    )
     priority = []
-    for target in (*policy.regime_symbols, *urgent, *movers, *eligible):
+    for target in (*policy.regime_symbols, *urgent, *overdue, *movers, *eligible):
         if target in remaining:
             priority.append(target)
             remaining.remove(target)

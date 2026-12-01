@@ -8,8 +8,11 @@ import json
 import os
 import shutil
 import signal
+import ssl
 import threading
 import time
+from functools import partial
+from http.client import HTTPSConnection
 
 from services.v2_market_parallel_reads import MarketReadShutdownFailed
 from services.v2_quant_research import QuantResearch
@@ -42,6 +45,19 @@ def configured_collect_workers(environ=None):
     return int(value)
 
 
+def market_connection_factory():
+    # Load trusted roots once per hub, not once per symbol/GET. The context is
+    # configured before publication and never mutated after workers receive it.
+    # Only the TLS policy is shared: every call still creates an independent
+    # connection, preserving per-request timeout and guaranteed close behavior.
+    context = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH)
+    # Preserve HTTPSConnection's own default-context HTTP/1.1 settings too.
+    context.set_alpn_protocols(["http/1.1"])
+    if context.post_handshake_auth is not None:
+        context.post_handshake_auth = True
+    return partial(HTTPSConnection, context=context)
+
+
 def create_hub(
     connect,
     cache,
@@ -63,6 +79,7 @@ def create_hub(
             enabled=True,
             incremental=True,
             timeout=3,
+            connection_factory=market_connection_factory(),
         ),
         cache=cache,
         archive=IncrementalArchive(archive, environment),

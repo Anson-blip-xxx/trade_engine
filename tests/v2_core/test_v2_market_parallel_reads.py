@@ -1,5 +1,6 @@
 """Pure bounded public-read fanout and owner-thread market publication tests."""
 
+import ssl
 import threading
 import time
 from contextlib import contextmanager
@@ -11,7 +12,7 @@ from services import v2_market_hub_entry as entry
 from services.v2_market_parallel_reads import MarketReadShutdownFailed, collect_reads
 from services.v2_shared_market import IncrementalArchive, SharedMarketHub
 from tests.v2_core.test_v2_shared_market import CH, Cache, Public, contract
-from v2_core.public_market import BinancePublicMarket
+from v2_core.public_market import BinancePublicMarket, PublicMarketError
 from v2_core.shared_market import MarketPolicy
 
 
@@ -261,6 +262,100 @@ def test_factory_keeps_serial_default_and_binds_stop_to_explicit_parallel_mode()
     assert parallel.environment == parallel.transport.environment == "SANDBOX"
     stop.set()
     assert parallel.run_once()["status"] == "STOPPED"
+
+
+def test_market_factory_loads_trusted_roots_once_but_never_shares_connections(
+    monkeypatch,
+):
+    create_context = entry.ssl.create_default_context
+    loaded = []
+
+    def counted_context(**kwargs):
+        loaded.append(kwargs)
+        return create_context(**kwargs)
+
+    monkeypatch.setattr(entry.ssl, "create_default_context", counted_context)
+    factory = entry.market_connection_factory()
+    connections = [factory("demo-fapi.binance.com", timeout=3) for _ in range(8)]
+    try:
+        context = connections[0]._context
+        assert loaded == [{"purpose": ssl.Purpose.SERVER_AUTH}]
+        assert context.check_hostname is True
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert all(connection._context is context for connection in connections)
+        assert len({id(connection) for connection in connections}) == 8
+        assert all(connection.timeout == 3 for connection in connections)
+        assert all(connection.sock is None for connection in connections)  # no network
+    finally:
+        for connection in connections:
+            connection.close()
+
+
+def test_hub_shared_tls_policy_keeps_get_budget_timeout_and_close(monkeypatch):
+    from services.v2_s3_candles import STRUCTURE_VERSION
+
+    connections, weights = [], []
+    allowed = [True]
+
+    class Connection:
+        def __init__(self, host, *, timeout, context):
+            assert host == "demo-fapi.binance.com" and timeout == 3
+            self.context, self.closed = context, False
+            connections.append(self)
+
+        def request(self, method, target, headers):
+            assert method == "GET" and target.startswith("/fapi/v1/klines?")
+            if "ETHUSDT" in target:
+                raise TimeoutError("not surfaced")
+
+        def getresponse(self):
+            return SimpleNamespace(status=200, read=lambda _: b"[]")
+
+        def close(self):
+            self.closed = True
+
+    def permit(weight):
+        weights.append(weight)
+        return allowed[0]
+
+    monkeypatch.setattr(entry, "HTTPSConnection", Connection)
+    hub = entry.create_hub(
+        lambda: pytest.fail("no database access"),
+        Cache(),
+        CH(),
+        feature_version=STRUCTURE_VERSION,
+        collect_workers=4,
+    )
+    hub.transport.budget = SimpleNamespace(permit=permit)
+
+    def read(target):
+        return hub.transport(
+            "/fapi/v1/klines",
+            {
+                "symbol": target,
+                "interval": "1m",
+                "startTime": 86400000,
+                "endTime": 86459999,
+                "limit": 1,
+            },
+        )
+
+    result = collect(["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"], read)
+    assert result == [
+        {"value": []},
+        {"reason": "PUBLIC_TRANSPORT_FAILURE"},
+        {"value": []},
+        {"value": []},
+    ]
+    assert weights == [1] * 4 and len(connections) == 4
+    assert all(connection.closed for connection in connections)
+    assert len({id(connection.context) for connection in connections}) == 1
+    assert connections[0].context.check_hostname is True
+    assert connections[0].context.verify_mode == ssl.CERT_REQUIRED
+    allowed[0] = False
+    with pytest.raises(PublicMarketError, match="QUOTA_DENIED"):
+        read("BTCUSDT")
+    assert weights == [1] * 5 and len(connections) == 4
 
 
 def hub_scene(monkeypatch, *, failed=(), stop=None, archive_failed=False):

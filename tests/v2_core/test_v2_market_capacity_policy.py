@@ -24,6 +24,7 @@ def test_collector_dropin_retries_with_backoff_without_permanent_start_limit():
     assert config["Unit"]["StartLimitIntervalSec"] == "0"
     assert config["Service"]["Restart"] == "on-failure"
     assert config["Service"]["RestartSec"] == "10s"
+    assert config["Service"]["CPUQuota"] == "200%"
     assert config["Service"]["Environment"] == "V2_MARKET_COLLECT_WORKERS=4"
 
 
