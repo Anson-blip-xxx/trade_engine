@@ -1,14 +1,30 @@
 """Isolated acceptance for the SANDBOX capacity allocation, never order risk."""
 
+from configparser import ConfigParser
+from pathlib import Path
+
 import pytest
 
-from tests.v2_core.test_v2_shared_market import shared as shared_fixture
 from tests.support.v2_admission import database as database_fixture
+from tests.v2_core.test_v2_shared_market import shared as shared_fixture
 from v2_core.shared_market import AdmissionBudgetPolicy, HostBudget, MarketPolicy
 from v2_core.state import BusinessState, StateKey
 
 database = database_fixture
 shared = shared_fixture
+
+
+def test_collector_dropin_retries_with_backoff_without_permanent_start_limit():
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "deploy/v2-testnet/market-collector-capacity-20261201.conf"
+    )
+    config = ConfigParser(interpolation=None)
+    config.read(path)
+    assert config["Unit"]["StartLimitIntervalSec"] == "0"
+    assert config["Service"]["Restart"] == "on-failure"
+    assert config["Service"]["RestartSec"] == "10s"
+    assert config["Service"]["Environment"] == "V2_MARKET_COLLECT_WORKERS=4"
 
 
 def allocation(connect):

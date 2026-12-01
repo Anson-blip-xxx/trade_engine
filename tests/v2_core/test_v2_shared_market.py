@@ -170,7 +170,23 @@ def test_catalog_freshness_and_digest_fail_closed(shared):
         catalog.read(1000)
 
 
-def test_host_budget_atomic_across_accounts_and_preserves_management_reserve(shared):
+def test_host_budget_atomic_across_accounts_and_preserves_management_reserve(
+    shared, monkeypatch
+):
+    # Exercise the real concurrent row locks within ONE budget minute. Letting
+    # wall time roll over between permits legitimately replenishes the budget
+    # and makes this atomicity assertion flaky; reset semantics are separate.
+    with shared() as conn:
+        fixed_now = conn.execute(
+            "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
+        ).fetchone()[0]
+    locked_state = HostBudget._locked_state
+
+    def same_minute(self, conn):
+        window, used, market, blocked, _ = locked_state(self, conn)
+        return window, used, market, blocked, fixed_now
+
+    monkeypatch.setattr(HostBudget, "_locked_state", same_minute)
     policy = MarketPolicy(shared_weight_limit=120, market_weight_limit=60)
     key = StateKey(
         "BINANCE",

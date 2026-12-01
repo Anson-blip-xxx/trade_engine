@@ -11,6 +11,7 @@ import signal
 import threading
 import time
 
+from services.v2_market_parallel_reads import MarketReadShutdownFailed
 from services.v2_quant_research import QuantResearch
 from services.v2_s3_candles import CORRECTED_VERSION, PRICE_VERSION, STRUCTURE_VERSION
 from services.v2_shared_market import IncrementalArchive, SharedMarketHub
@@ -33,7 +34,24 @@ def configured_feature_version(environ=None):
     return version
 
 
-def create_hub(connect, cache, archive, *, feature_version, public_shadow=False):
+def configured_collect_workers(environ=None):
+    settings = os.environ if environ is None else environ
+    value = settings.get("V2_MARKET_COLLECT_WORKERS", "1")
+    if type(value) is not str or value not in {"1", "2", "3", "4"}:
+        raise ValueError("MARKET_COLLECT_WORKERS_INVALID")
+    return int(value)
+
+
+def create_hub(
+    connect,
+    cache,
+    archive,
+    *,
+    feature_version,
+    public_shadow=False,
+    collect_workers=1,
+    stop_requested=None,
+):
     if type(public_shadow) is not bool:
         raise ValueError("MARKET_PUBLIC_SHADOW_MODE_INVALID")
     environment = "LIVE" if public_shadow else "SANDBOX"
@@ -55,6 +73,8 @@ def create_hub(connect, cache, archive, *, feature_version, public_shadow=False)
         # Priorities are read only, and still intersect the LIVE catalog. This
         # does not grant Testnet tradability to a LIVE-only listed contract.
         priority_environment="SANDBOX",
+        collect_workers=collect_workers,
+        stop_requested=stop_requested,
         quant_research=None
         if public_shadow
         else QuantResearch(
@@ -71,6 +91,7 @@ def main(*, public_shadow=False):
     import redis
 
     feature_version = configured_feature_version()
+    collect_workers = configured_collect_workers()
     if type(public_shadow) is not bool:
         raise ValueError("MARKET_PUBLIC_SHADOW_MODE_INVALID")
     if public_shadow and "V2_MARKET_FEATURE_VERSION" not in os.environ:
@@ -107,6 +128,8 @@ def main(*, public_shadow=False):
                 archive,
                 feature_version=feature_version,
                 public_shadow=public_shadow,
+                collect_workers=collect_workers,
+                stop_requested=stop.is_set,
             )
             while not stop.is_set():
                 # Loss of this session fences the writer; do not reconnect it.
@@ -120,6 +143,11 @@ def main(*, public_shadow=False):
                         raise ValueError("MARKET_DISK_RESERVE_REQUIRED")
                     result = hub.run_once()
                     interval = MarketPolicy.read(connect, environment).interval_ms
+                except MarketReadShutdownFailed:
+                    # A daemon read that failed bounded shutdown is never
+                    # reused or overlapped with a new batch. Process exit lets
+                    # systemd reclaim its sockets/threads before restarting.
+                    raise SystemExit("MARKET_READ_SHUTDOWN_FAILED") from None
                 except Exception as exc:  # noqa: BLE001 - safe diagnostic code only
                     result = {"status": "RETRY", "reason": diagnostic_code(exc)}
                     interval = 5000

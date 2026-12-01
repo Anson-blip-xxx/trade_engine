@@ -4,6 +4,7 @@ import json
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
+from decimal import Decimal
 from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
@@ -26,6 +27,7 @@ from tests.v2_core.test_v2_strategy_sizing import sizing_policy, sizing_scene
 from v2_core.evidence import canonical
 from v2_core.shared_market import Catalog
 from v2_core.signals import Signals
+from v2_core.strategy_entry_worker import FrozenEntryCandidate
 
 __all__ = ["database", "fenced"]
 
@@ -37,7 +39,15 @@ def now(connect):
         ).fetchone()[0]
 
 
-def scene(fenced, *, side="BUY", source="tv_bridge", builder_policy=None):
+def scene(
+    fenced,
+    *,
+    side="BUY",
+    source="tv_bridge",
+    builder_policy=None,
+    deployment_config=None,
+    market_bars=None,
+):
     with fenced.admin() as conn:
         for migration in (
             "20261126_strategy_entry_candidates.sql",
@@ -53,7 +63,9 @@ def scene(fenced, *, side="BUY", source="tv_bridge", builder_policy=None):
     )
     _, _, _, template = sizing_scene(side=side, policy=sizing, selected_leverage=2)
     deployment = financial.binding(
-        config={
+        config=deployment_config
+        if deployment_config is not None
+        else {
             "candidate_builder": (
                 builder_policy or policy(max_structure_age_ms=1800000)
             ).binding_config(),
@@ -115,7 +127,11 @@ def scene(fenced, *, side="BUY", source="tv_bridge", builder_policy=None):
         assert not_before_ms == snapshot["observed_at"]
         assert 1 <= max_age_ms <= 90000
         completed = closed_at_ms // 900000 * 900000
-        rows = bars(side=side)
+        rows = (
+            bars(side=side)
+            if market_bars is None
+            else [dict(row) for row in market_bars]
+        )
         offset = completed - len(rows) * 60000
         rows = [{**r, "t": r["t"] + offset} for r in rows]
         rows += [
@@ -139,6 +155,11 @@ def scene(fenced, *, side="BUY", source="tv_bridge", builder_policy=None):
             quote_at_ms=tick,
             filters_at_ms=tick,
             leverage_proof_json=canonical(proof),
+            **(
+                {"entry_price": frame.bars[-1]["c"], "mark_price": frame.bars[-1]["c"]}
+                if market_bars is not None
+                else {}
+            ),
         )
 
     def execution(plan):
@@ -331,6 +352,101 @@ def test_frozen_recovery_precedes_disabled_deployment_and_revoked_route(fenced):
     assert replay["status"] == "RECOVERY_REQUIRED"
     assert replay["candidate_digest"] == result["candidate_digest"]
     assert selected.calls == []
+
+
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+@pytest.mark.parametrize("source", ["quant", "s3", "tv_bridge"])
+def test_shipped_json_reaches_sizing_freeze_and_prepared_without_rewriting_policy(
+    fenced, side, source
+):
+    # The actual release artifact must reach sizing unchanged. Calling
+    # binding_config() here would hide a broken release, as the old fixture did.
+    config = json.loads((ROOT / "deploy/v2-testnet/causal-trend-v1.json").read_text())
+    rows = bars(side=side)
+    for index, row in enumerate(rows):
+        shift = (
+            (Decimal(".5") if side == "BUY" else Decimal("-.5"))
+            if index >= len(rows) - 15
+            else Decimal(0)
+        )
+        center = Decimal(row["c"]) + shift
+        row.update(
+            o=str(Decimal(row["o"]) + shift),
+            c=str(center),
+            h=str(center + Decimal(".3")),
+            l=str(center - Decimal(".3")),
+        )
+    selected = scene(
+        fenced, side=side, source=source, deployment_config=config, market_bars=rows
+    )
+    # This disposable account permits the release's 1000-USDT sizing scenario;
+    # the older fixture's 100-USDT reference-notional cap is intentionally tighter.
+    financial.AccountRisk(fenced.admin).configure(
+        financial.SCOPE,
+        financial.AccountPolicy("USDT", "1000", 10, 0, "qa", 60000),
+        expected_version=1,
+    )
+    result = run_entry_work(
+        fenced.admin,
+        binding=selected.binding,
+        registry=financial.REGISTRY,
+        producer=selected.deployment.instance_id,
+        source=source,
+        stop=Event(),
+        clock_ms=financial.now,
+        candidate_producer=selected.producer,
+    )
+    assert result["signals"] == {selected.identity: "PREPARED"}, result
+    state = selected.producer._state(selected.identity)
+    assert state.receipt is not None and state.receipt.outcome == "INTENT"
+    # Receipt-first recovery intentionally hides the candidate in state. Read
+    # its immutable stored proof, then compare it with the admitted plan.
+    with fenced.admin() as conn:
+        stored_config, snapshot = conn.execute(
+            "SELECT e.config,e.snapshot FROM v2_strategy_entry_candidates c "
+            "JOIN v2_decision_evidence e "
+            "ON (e.evidence_ref,e.signal_id)=(c.evidence_ref,c.signal_id) "
+            "WHERE c.consumer=%s AND c.signal_id=%s",
+            (selected.deployment.consumer, selected.identity),
+        ).fetchone()
+        plan = financial.read_trade_plan(conn, state.receipt.intent_id)
+    proof = snapshot["features"]["strategy_entry_candidate"]
+    saved = FrozenEntryCandidate.from_payload(proof["candidate"])
+    assert saved.candidate_digest == proof["candidate_digest"]
+    assert plan == saved.plan
+    assert stored_config == config
+    assert saved.features["sizing"]["status"] == "SIZED"
+    assert saved.plan.side == side and saved.plan.leverage == 2
+    assert saved.binding.config_json == canonical(config)
+    assert saved.plan.config_digest == selected.deployment.config_digest
+    assert selected.calls == ["market", "account", "execution"]
+    with fenced.admin() as conn:
+        assert conn.execute("SELECT status FROM v2_orders").fetchall() == [
+            ("PREPARED",)
+        ]
+        assert conn.execute("SELECT count(*) FROM v2_fills").fetchone() == (0,)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("pool_fraction", "0.70"),
+        ("single_margin_fraction", "0.10"),
+        ("max_margin_consumption", "0.60"),
+    ],
+)
+def test_release_representation_mismatch_stops_before_market_and_account(
+    fenced, field, value
+):
+    config = json.loads((ROOT / "deploy/v2-testnet/causal-trend-v1.json").read_text())
+    config["sizing"]["policy"][field] = value
+    selected = scene(fenced, deployment_config=config)
+    with pytest.raises(ValueError, match="STRATEGY_PRODUCER_FROZEN_POLICY_MISMATCH"):
+        selected.producer.prepare(selected.identity)
+    assert selected.calls == []
+    assert candidate(selected) is None
+    with fenced.admin() as conn:
+        assert conn.execute("SELECT count(*) FROM v2_trade_intents").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("trigger", ["stop", "route", "deployment", "error"])

@@ -30,7 +30,11 @@ from v2_core.strategy_candidate_builder import (
 )
 from v2_core.strategy_deployment import StrategyDeployments, _key, _read_current
 from v2_core.strategy_entry_store import StrategyEntryStore
-from v2_core.strategy_registry import StrategyRegistry, strategy_identifier
+from v2_core.strategy_registry import (
+    DeploymentBinding,
+    StrategyRegistry,
+    strategy_identifier,
+)
 from v2_core.strategy_sizing import (
     StrategySizingFacts,
     StrategySizingPolicy,
@@ -66,11 +70,26 @@ def _policies(binding):
     if type(values.get("allowed_leverages")) is not list:
         raise ValueError("STRATEGY_PRODUCER_SIZING_CONFIG_INVALID")
     values["allowed_leverages"] = tuple(values["allowed_leverages"])
-    return (
-        CandidatePolicy(**builder["policy"]),
-        StrategySizingPolicy(**values),
-        producer,
-    )
+    candidate_policy = CandidatePolicy(**builder["policy"])
+    sizing_policy = StrategySizingPolicy(**values)
+    # Deployment identity covers the exact immutable text, while the policy
+    # constructors normalize numeric strings. Reject representation drift
+    # BEFORE market/private I/O instead of discovering it only in sizing. Never
+    # rewrite a published binding or weaken size_candidate's final equality.
+    if (
+        builder != candidate_policy.binding_config()
+        or sizing != sizing_policy.binding_config()
+        or config.get("capital") != sizing_policy.capital_config()
+    ):
+        raise ValueError("STRATEGY_PRODUCER_FROZEN_POLICY_MISMATCH")
+    return candidate_policy, sizing_policy, producer
+
+
+def validate_candidate_configuration(binding):
+    """Pure operator/startup check; no normalization, publication or permission."""
+    if type(binding) is not DeploymentBinding:
+        raise TypeError("STRATEGY_PRODUCER_DEPLOYMENT_REQUIRED")
+    _policies(binding)
 
 
 def _rules(row, target):

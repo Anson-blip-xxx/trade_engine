@@ -8,6 +8,7 @@ import json
 import threading
 from contextlib import contextmanager
 from dataclasses import asdict, replace
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -233,6 +234,7 @@ def job_case(monkeypatch):
         reader=object(),
         public=Public(),
         runtime=object(),
+        configuration_preflight=module._configuration_preflight,
     )
 
     def private_for(tenant, target, scope):
@@ -296,12 +298,15 @@ def job_case(monkeypatch):
         maintenance, "SignalMaintenance", lambda *_args, **_kwargs: object()
     )
     monkeypatch.setattr(
-        module, "scan_catalog", lambda *_args, **_kwargs: db.events.append("SCAN")
+        module, "scan_catalog_cycle", lambda *_args, **_kwargs: db.events.append("SCAN")
     )
     monkeypatch.setattr(
         module.MarketPolicy, "read", lambda *_a, **_kw: module.MarketPolicy()
     )
     monkeypatch.setattr(module, "_market_client", lambda: client)
+    monkeypatch.setattr(
+        module, "_configuration_preflight", lambda *_: db.events.append("CONFIGURATION")
+    )
     monkeypatch.setattr(
         market, "ClosedMarketReader", lambda *_args, **_kwargs: value.reader
     )
@@ -321,6 +326,7 @@ def test_disabled_job_never_reads_keys_or_market_client(job_case, monkeypatch, s
     monkeypatch.setattr(module, "run_entry_work", forbidden)
     monkeypatch.setattr(module, "_dispatch_runtime", forbidden)
     monkeypatch.setattr(module, "dispatch_prepared", forbidden)
+    monkeypatch.setattr(module, "_configuration_preflight", forbidden)
     assert (
         module.typed_runtime_job(
             value.stop, replace(value.config, entries_enabled=False), source
@@ -358,6 +364,7 @@ def test_enabled_job_order_and_cleanup_are_explicit(job_case):
         "BEGIN",
         ("FENCE", "OPEN"),
         "COMMIT",
+        "CONFIGURATION",
         "PRIVATE",
         "PRODUCER",
         "WORK",
@@ -370,6 +377,81 @@ def test_enabled_job_order_and_cleanup_are_explicit(job_case):
         "idle_in_transaction_session_timeout='5s'" in sql
         for sql, _ in value.db.statements
     )
+
+
+@pytest.mark.parametrize("source", ["quant", "s3", "tv_bridge"])
+@pytest.mark.parametrize("valid", [True, False])
+def test_actual_release_preflight_precedes_keys_and_market(
+    job_case, monkeypatch, capsys, source, valid
+):
+    from tests.v2_core.test_v2_strategy_deployment_execution import binding
+    from v2_core import strategy_deployment
+
+    value = job_case
+    path = (
+        Path(__file__).resolve().parents[2] / "deploy/v2-testnet/causal-trend-v1.json"
+    )
+    raw_config = json.loads(path.read_text())
+    if not valid:
+        raw_config["sizing"]["policy"]["pool_fraction"] = "0.70"
+    published = binding(config=raw_config)
+
+    class Deployments:
+        def __init__(self, connect, registry):
+            assert callable(connect)
+            assert registry is not None
+
+        def read(self, scope, producer):
+            assert scope == value.config.entry.binding.scope
+            assert producer == value.config.entry.producer
+            assert value.db.events[-1] == "COMMIT"
+            value.db.events.append("CONFIGURATION")
+            return published
+
+    monkeypatch.setattr(strategy_deployment, "StrategyDeployments", Deployments)
+    monkeypatch.setattr(
+        module, "_configuration_preflight", value.configuration_preflight
+    )
+    if valid:
+        assert module.typed_runtime_job(value.stop, value.config, source) == "COMPLETED"
+        assert value.db.events.index("CONFIGURATION") < value.db.events.index("PRIVATE")
+        return
+    monkeypatch.setattr(managed, "private_for", forbidden)
+    monkeypatch.setattr(module, "_market_client", forbidden)
+    with pytest.raises(ValueError, match="^STRATEGY_PRODUCER_FROZEN_POLICY_MISMATCH$"):
+        module.typed_runtime_job(value.stop, value.config, source)
+    report = json.loads(capsys.readouterr().out)
+    assert report["failure_counts"] == [
+        {
+            "stage": "CONFIGURATION",
+            "reason": "STRATEGY_PRODUCER_FROZEN_POLICY_MISMATCH",
+            "count": 1,
+        }
+    ]
+    assert "PRIVATE" not in value.db.events
+    assert "pool_fraction" not in json.dumps(report)
+
+
+def test_configuration_read_failure_is_sanitized_before_private_ports(
+    job_case, monkeypatch, capsys
+):
+    def fail(*_):
+        raise RuntimeError("sensitive-config-and-query")
+
+    monkeypatch.setattr(module, "_configuration_preflight", fail)
+    monkeypatch.setattr(managed, "private_for", forbidden)
+    monkeypatch.setattr(module, "_market_client", forbidden)
+    with pytest.raises(RuntimeError):
+        module.typed_runtime_job(job_case.stop, job_case.config, "s3")
+    output = capsys.readouterr().out
+    assert "sensitive-config-and-query" not in output
+    assert json.loads(output)["failure_counts"] == [
+        {
+            "stage": "CONFIGURATION",
+            "reason": "STRATEGY_PRODUCER_CONFIG_UNAVAILABLE",
+            "count": 1,
+        }
+    ]
 
 
 @pytest.mark.parametrize("phase", ["preflight", "open"])
@@ -392,7 +474,7 @@ def test_stop_after_maintenance_skips_scan_and_private_ports(job_case, monkeypat
         "run_signal_maintenance",
         lambda *_args, **_kwargs: job_case.stop.set() or {"status": "COMPLETED"},
     )
-    monkeypatch.setattr(module, "scan_catalog", forbidden)
+    monkeypatch.setattr(module, "scan_catalog_cycle", forbidden)
     monkeypatch.setattr(managed, "private_for", forbidden)
     assert (
         module.typed_runtime_job(job_case.stop, job_case.config, "quant") == "STOPPED"

@@ -154,6 +154,11 @@ class IncrementalCandles:
         return self.cache_prepared(prepared)
 
     def prepare(self, target, observed):
+        planned = self.plan_read(target, observed)
+        return self.finish_read(planned, self.fetch_read(planned))
+
+    def plan_read(self, target, observed):
+        """Owner thread only: cache/CH clients never cross worker boundaries."""
         symbol(target)
         milliseconds(observed)
         key = f"v2:incremental:{self.environment}:{target}"
@@ -176,10 +181,13 @@ class IncrementalCandles:
             if bars
             else observed - 86400000
         )
-        # A hole cannot be concealed by carrying forward the last price.
-        new = []
+        return {"target": target, "observed": observed, "bars": bars, "start": start}
+
+    def fetch_read(self, planned):
+        """Independent bounded HTTP GET; the original atomic host budget applies."""
+        target, observed, start = (planned[k] for k in ("target", "observed", "start"))
         if start < observed:
-            rows = self.transport(
+            return self.transport(
                 "/fapi/v1/klines",
                 {
                     "symbol": target,
@@ -189,7 +197,15 @@ class IncrementalCandles:
                     "limit": (observed - start) // 60000,
                 },
             )
-            new = normalize_rows(rows, start, observed)
+        return []
+
+    def finish_read(self, planned, rows):
+        """Owner thread only: validate facts/build features before any publication."""
+        target, observed, start, bars = (
+            planned[k] for k in ("target", "observed", "start", "bars")
+        )
+        # A hole cannot be concealed by carrying forward the last price.
+        new = normalize_rows(rows, start, observed) if start < observed else []
         combined = (new + bars)[:1440]
         batch = {
             "source": "BINANCE_FUTURES",
@@ -316,6 +332,8 @@ class SharedMarketHub:
         feature_version=PRICE_VERSION,
         publish_signals=True,
         priority_environment=None,
+        collect_workers=1,
+        stop_requested=None,
     ):
         environment = getattr(transport, "environment", None)
         priority_environment = (
@@ -326,6 +344,9 @@ class SharedMarketHub:
             or environment not in {"LIVE", "SANDBOX"}
             or priority_environment not in {"LIVE", "SANDBOX"}
             or (publish_signals and priority_environment != environment)
+            or type(collect_workers) is not int
+            or not 1 <= collect_workers <= 4
+            or (stop_requested is not None and not callable(stop_requested))
             or (
                 not publish_signals
                 and (environment != "LIVE" or quant_research is not None)
@@ -343,6 +364,8 @@ class SharedMarketHub:
         self.publish_signals = publish_signals
         self.priority_environment = priority_environment
         self.quant_research = quant_research
+        self.collect_workers = collect_workers
+        self.stop_requested = stop_requested or (lambda: False)
         self.catalog = Catalog(connect, self.environment, clock_ms)
         self.candles = IncrementalCandles(
             transport, cache, archive, feature_version=feature_version
@@ -466,6 +489,12 @@ class SharedMarketHub:
         return "PROJECTED"
 
     def run_once(self):
+        if self.stop_requested():
+            return {
+                "status": "STOPPED",
+                "results": [],
+                "collect_workers": self.collect_workers,
+            }
         policy = MarketPolicy.read(self.connect, self.environment)
         quant_policy = None
         quant_policy_error = None
@@ -515,18 +544,88 @@ class SharedMarketHub:
         )
         results = []
         prepared = []
-        for target in batch:
-            if self.monotonic() - started >= policy.cycle_budget_ms:
+        deadline = started + policy.cycle_budget_ms
+        # Do not prepare the entire batch before the first GET. Cold archive
+        # reads can otherwise spend every cycle on planning and never advance
+        # even the first symbol. Each bounded chunk completes before the next.
+        for offset in range(0, len(batch), self.collect_workers):
+            plans = []
+            for target in batch[offset : offset + self.collect_workers]:
+                if self.stop_requested() or self.monotonic() >= deadline:
+                    break
+                try:
+                    if self.collect_workers == 1:
+                        prepared.append(self.candles.prepare(target, observed))
+                    else:
+                        plans.append(self.candles.plan_read(target, observed))
+                except Exception as exc:  # noqa: BLE001 - safe diagnostic code only
+                    reason = diagnostic_code(exc)
+                    self._head(target, 0, "RETRY", reason)
+                    results.append(
+                        {"symbol": target, "status": "RETRY", "reason": reason}
+                    )
+            tail = False
+            if plans:
+                from services.v2_market_parallel_reads import collect_reads
+
+                read_now = self.monotonic()
+                # Preserve the serial path's soft-cycle semantics: an already
+                # admitted plan gets one finite read opportunity, even if CH
+                # planning used the remaining cycle. A tail allows only ONE
+                # symbol, at most 3s of GET time, then ends this cycle; it never
+                # relaxes source freshness or grants new background work.
+                tail = deadline - read_now < 3000
+                reading = plans[:1] if tail else plans
+                fetched = collect_reads(
+                    reading,
+                    self.candles.fetch_read,
+                    workers=self.collect_workers,
+                    deadline_ms=read_now + 3000 if tail else deadline,
+                    clock_ms=self.monotonic,
+                    stop_requested=self.stop_requested,
+                )
+                fetched += [{"reason": "MARKET_COLLECTION_BUDGET"}] * (
+                    len(plans) - len(reading)
+                )
+                for planned, outcome in zip(plans, fetched, strict=True):
+                    target = planned["target"]
+                    reason = outcome.get("reason")
+                    if reason == "MARKET_COLLECTION_BUDGET":
+                        # Unattempted/late reads remain due; do not impose the
+                        # ordinary retry delay on work skipped for fairness.
+                        results.append(
+                            {"symbol": target, "status": "DEFERRED", "reason": reason}
+                        )
+                        continue
+                    try:
+                        if reason is not None:
+                            raise ValueError(reason)
+                        prepared.append(
+                            self.candles.finish_read(planned, outcome["value"])
+                        )
+                    except Exception as exc:  # noqa: BLE001 - isolate malformed/failed symbol
+                        reason = diagnostic_code(exc)
+                        self._head(target, 0, "RETRY", reason)
+                        results.append(
+                            {"symbol": target, "status": "RETRY", "reason": reason}
+                        )
+            if tail or self.stop_requested() or self.monotonic() >= deadline:
                 break
-            try:
-                prepared.append(self.candles.prepare(target, observed))
-            except Exception as exc:  # noqa: BLE001 - safe diagnostic code only
-                reason = diagnostic_code(exc)
-                self._head(target, 0, "RETRY", reason)
-                results.append({"symbol": target, "status": "RETRY", "reason": reason})
+        if self.stop_requested():
+            return {
+                "status": "STOPPED",
+                "results": results,
+                "collect_workers": self.collect_workers,
+            }
         self.candles.archive.put_many({p["target"]: p["new"] for p in prepared})
         quant_spent = 0
         for item in prepared:
+            if self.stop_requested():
+                return {
+                    "status": "STOPPED",
+                    "results": results,
+                    "collect_workers": self.collect_workers,
+                }
             target = item["target"]
             try:
                 frame = self.candles.cache_prepared(item)
@@ -597,6 +696,7 @@ class SharedMarketHub:
             "fresh": fresh,
             "pending": len(universe) - fresh,
             "elapsed_ms": self.monotonic() - started,
+            "collect_workers": self.collect_workers,
             "results": results,
             "quant": {
                 "mode": "INVALID"

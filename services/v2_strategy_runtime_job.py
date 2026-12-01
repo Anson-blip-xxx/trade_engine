@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from services.v2_entry_worker import EntryPorts
 from services.v2_execution_guard import create_execution_guard
 from services.v2_management_runtime import ManagementBinding
-from services.v2_strategy_catalog_scan import scan_catalog
+from services.v2_strategy_catalog_scan import scan_catalog_cycle
 from services.v2_strategy_entry_job import (
     EntryJobSpec,
     entry_transaction,
@@ -37,7 +37,7 @@ class StrategyJobConfig:
     entry: EntryJobSpec
     entries_enabled: bool = False
     selected_leverage: int = 2
-    scan_limit: int = 40
+    scan_limit: int = 100
 
     def __post_init__(self):
         if (
@@ -66,6 +66,7 @@ def typed_entry_ports_for(tenant, target, values):
         or leverage not in {"2", "3", "5"}
     ):
         raise ValueError("TYPED_STRATEGY_EXPLICIT_TESTNET_MODE_REQUIRED")
+
     # Count and wall-time are independent bounds. A tiny consumption limit
     # must not also throttle discovery; the typed scheduler owns its separate
     # bounded hot page. Keep time for maintenance/dispatch inside the enclosing
@@ -204,6 +205,8 @@ _BATCH_FAILURE_CODES = frozenset(
         "STRATEGY_PRODUCER_VENUE_FACTS_REQUIRED",
         "STRATEGY_PRODUCER_DEPLOYMENT_CHANGED",
         "STRATEGY_PRODUCER_EXPIRED_BEFORE_COMMIT",
+        "STRATEGY_PRODUCER_FROZEN_POLICY_MISMATCH",
+        "STRATEGY_PRODUCER_CONFIG_UNAVAILABLE",
         "SIZING_STALE_FACTS",
         "SIZING_FUTURE_FACTS",
         "EXECUTION_FENCED",
@@ -263,6 +266,7 @@ def _batch_diagnostic(result, source):
                     "CONSUME",
                     "CONTEXT_RESOLUTION",
                     "ACK",
+                    "CONFIGURATION",
                 }
                 else "UNKNOWN"
             )
@@ -314,6 +318,18 @@ def _bounded_connect(connect):
             yield conn
 
     return bounded
+
+
+def _configuration_preflight(connect, config):
+    """Validate the actual published typed binding before credentials/network."""
+    from services.v2_strategy_candidate_producer import validate_candidate_configuration
+    from v2_core.strategy_deployment import StrategyDeployments
+
+    spec = config.entry
+    selected = StrategyDeployments(connect, spec.registry()).read(
+        spec.binding.scope, spec.producer
+    )
+    validate_candidate_configuration(selected)
 
 
 class BoundedRiskArchive:
@@ -617,7 +633,7 @@ def typed_runtime_job(stop, config, source):
         for item in maintained.get(lane, {}).values()
     )
     if source == "quant" and not stop.is_set():
-        scan_catalog(
+        scan_catalog_cycle(
             connect,
             binding=binding,
             instance_id=spec.producer,
@@ -638,6 +654,25 @@ def typed_runtime_job(stop, config, source):
     # Check current OPEN before decrypting or contacting any venue dependency.
     with entry_transaction(connect, binding=binding, guard=guard, stop=stop)():
         pass
+    try:
+        _configuration_preflight(connect, config)
+    except Exception as exc:
+        code = (
+            "STRATEGY_PRODUCER_FROZEN_POLICY_MISMATCH"
+            if type(exc) is ValueError
+            and str(exc) == "STRATEGY_PRODUCER_FROZEN_POLICY_MISMATCH"
+            else "STRATEGY_PRODUCER_CONFIG_UNAVAILABLE"
+        )
+        _batch_diagnostic(
+            {
+                "status": "BLOCKED",
+                "diagnostics": {
+                    "failures": [{"stage": "CONFIGURATION", "error_code": code}]
+                },
+            },
+            source,
+        )
+        raise
     target = {
         "target_registry": binding.registry_id,
         "binding_version": binding.binding_version,

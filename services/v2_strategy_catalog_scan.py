@@ -12,6 +12,7 @@ A cursor is disposable progress, never trading authority.
 from contextlib import nullcontext
 from dataclasses import asdict
 from hashlib import sha256
+from time import monotonic
 
 from services.v2_management_runtime import ManagementBinding
 from v2_core.shared_market import Catalog
@@ -21,6 +22,8 @@ from v2_core.strategy_registry import strategy_identifier
 
 _WINDOW = 900000
 _CLOCK = "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
+_CYCLE_MAX_PAGES = 6
+_CYCLE_BUDGET_MS = 2000
 
 
 def _page(symbols, before, window, limit):
@@ -133,3 +136,81 @@ def scan_catalog(
             "completion_scope": "CATALOG_ROTATION_NOT_WINDOW_COVERAGE",
             "execution_authorized": False,
         }
+
+
+def scan_catalog_cycle(
+    connect,
+    *,
+    binding,
+    instance_id,
+    guard,
+    stop,
+    limit=100,
+    catalog_max_age_ms=120000,
+    max_pages=_CYCLE_MAX_PAGES,
+    budget_ms=_CYCLE_BUDGET_MS,
+    clock=monotonic,
+):
+    """Fill a bounded catalog rotation independently of entry-consumer work.
+
+    Every page remains a separate fenced transaction with its own DB clock,
+    statement/lock timeouts and atomic signal/cursor commit. The wall budget is
+    deliberately soft: it is checked *between* pages, never interrupts a page
+    commit, and does not replace the runtime's outer hard deadline. A later
+    page failure leaves prior committed progress resumable by the next job.
+
+    A completed rotation always ends this cycle, including across a window
+    boundary. This cannot wrap into a second rotation or replay an expired
+    window: the original single-page scanner chooses and validates each page's
+    current DB window. Completion still does not promise full-window coverage.
+    """
+    if (
+        type(max_pages) is not int
+        or not 1 <= max_pages <= _CYCLE_MAX_PAGES
+        or type(budget_ms) is not int
+        or not 1 <= budget_ms <= _CYCLE_BUDGET_MS
+        or not callable(clock)
+    ):
+        raise ValueError("STRATEGY_SCAN_CYCLE_CONFIG_REQUIRED")
+    started = clock()
+    emitted, windows = [], []
+    result = None
+    pages = 0
+    reason = "PAGE_LIMIT"
+    for page_index in range(max_pages):
+        # The first call also performs all original argument validation, even
+        # if already stopped. Do not bypass the single-page validation/fence.
+        if page_index:
+            if stop.is_set():
+                reason = "STOPPED"
+                result = {**result, "status": "STOPPED"}
+                break
+            if (clock() - started) * 1000 >= budget_ms:
+                reason = "TIME_BUDGET"
+                break
+        page = scan_catalog(
+            connect,
+            binding=binding,
+            instance_id=instance_id,
+            guard=guard,
+            stop=stop,
+            limit=limit,
+            catalog_max_age_ms=catalog_max_age_ms,
+        )
+        result = page
+        pages += 1
+        emitted.extend(page["signals"])
+        window = page.get("window_ms")
+        if window is not None and (not windows or windows[-1] != window):
+            windows.append(window)
+        if page["status"] in {"COMPLETED", "STOPPED"}:
+            reason = page["status"]
+            break
+    return {
+        **result,
+        "signals": emitted,
+        "pages": pages,
+        "window_ids": windows,
+        "cycle_stop_reason": reason,
+        "execution_authorized": False,
+    }
