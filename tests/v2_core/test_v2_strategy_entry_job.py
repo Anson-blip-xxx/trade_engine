@@ -363,6 +363,9 @@ def test_live_unfrozen_signal_is_typed_wait_not_context_failure(fenced):
         ("NO_SETUP", "STRUCTURE_UNCONFIRMED", "COMPLETED"),
         ("NO_SETUP", "VOLUME_UNCONFIRMED", "COMPLETED"),
         ("UNKNOWN", "TAKER_FLOW_UNAVAILABLE", "BLOCKED"),
+        (None, "STRATEGY_PRODUCER_FACTS_EXPIRED", "BLOCKED"),
+        (None, "STRATEGY_PRODUCER_MARKET_STALE", "BLOCKED"),
+        ("NO_BUDGET", "NO_USABLE_BUDGET", "BLOCKED"),
         ("NO_SETUP", "UNRECOGNIZED_REASON", "BLOCKED"),
         (None, "STRUCTURE_UNCONFIRMED", "BLOCKED"),
     ],
@@ -397,11 +400,28 @@ def test_no_setup_is_completed_scan_not_terminal_receipt(
     assert result["expected_waits"] == (
         {identity: reason} if expected == "COMPLETED" else {}
     )
+    from v2_core.scheduling import typed_candidate_wait
+
+    diagnostic = typed_candidate_wait(
+        {
+            "status": "DEFERRED",
+            "observation": observation,
+            "reason": reason,
+            "execution_authorized": False,
+        }
+    )
+    assert result["pending"] == [
+        {"signal_id": identity, "reason": diagnostic["reason"]}
+    ]
+    assert result["diagnostics"]["typed_candidate_waits"] == [
+        {"signal_id": identity, **diagnostic}
+    ]
+    assert not result["diagnostics"]["failures"]
     with fenced.admin() as conn:
         assert conn.execute(
-            "SELECT completed_at FROM v2_strategy_tasks WHERE signal_id=%s",
+            "SELECT completed_at,error_code FROM v2_strategy_tasks WHERE signal_id=%s",
             (identity,),
-        ).fetchone() == (None,)
+        ).fetchone() == (None, diagnostic["task_code"])
         assert conn.execute(
             "SELECT count(*) FROM v2_signal_receipts WHERE signal_id=%s", (identity,)
         ).fetchone() == (0,)

@@ -8,6 +8,7 @@ No legacy evaluator, model, Redis context or dynamic import name is accepted.
 
 import json
 import time
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 
@@ -21,6 +22,7 @@ from services.v2_strategy_entry_job import (
     run_entry_work,
 )
 from v2_core.account_risk import _lock
+from v2_core.scheduling import typed_candidate_wait
 from v2_core.shared_market import MarketPolicy
 from v2_core.strategy_plan import PLAN_SCHEMA
 from v2_core.strategy_registry import StrategySpec, strategy_identifier
@@ -64,6 +66,26 @@ def typed_entry_ports_for(tenant, target, values):
         or leverage not in {"2", "3", "5"}
     ):
         raise ValueError("TYPED_STRATEGY_EXPLICIT_TESTNET_MODE_REQUIRED")
+    # Count and wall-time are independent bounds. A tiny consumption limit
+    # must not also throttle discovery; the typed scheduler owns its separate
+    # bounded hot page. Keep time for maintenance/dispatch inside the enclosing
+    # process budget, whose stop/kill fence remains authoritative.
+    def bounded_setting(name, default, low, high):
+        raw = values.get(name, str(default))
+        if (
+            type(raw) is not str
+            or not raw.isascii()
+            or not raw.isdecimal()
+            or not low <= int(raw) <= high
+        ):
+            raise ValueError("TYPED_ENTRY_BATCH_CONFIG_INVALID")
+        return int(raw)
+
+    batch_limit = bounded_setting("V2_TYPED_ENTRY_BATCH_LIMIT", 40, 1, 100)
+    batch_budget = bounded_setting("V2_TYPED_ENTRY_BATCH_BUDGET_MS", 20000, 100, 60000)
+    process_budget = bounded_setting("V2_ENTRY_WORK_MS", 90000, 60000, 300000)
+    if batch_budget > process_budget - 5000:
+        raise ValueError("TYPED_ENTRY_BATCH_CONFIG_INVALID")
     binding = ManagementBinding(
         scope_for(tenant, target),
         tenant,
@@ -79,8 +101,8 @@ def typed_entry_ports_for(tenant, target, values):
         (SPEC.entry_handler,),
         (SPEC.exit_handler,),
         (PLAN_SCHEMA,),
-        limit=5,
-        budget_ms=20000,
+        limit=batch_limit,
+        budget_ms=batch_budget,
     )
     config = StrategyJobConfig(entry, mode == "true", int(leverage))
     return EntryPorts(
@@ -147,6 +169,138 @@ def _history_diagnostic(result, source):
     try:
         print(json.dumps(payload, separators=(",", ":")), flush=True)
     except Exception:  # noqa: BLE001,S110 - diagnostics cannot control trading
+        pass
+
+
+_BATCH_FAILURE_CODES = frozenset(
+    {
+        "QueryCanceled",
+        "LockNotAvailable",
+        "OperationalError",
+        "InterfaceError",
+        "TimeoutError",
+        "DeadlockDetected",
+        "SerializationFailure",
+        "InsufficientPrivilege",
+        "UndefinedTable",
+        "UndefinedColumn",
+        "CANDLE_HISTORY_INCOMPLETE",
+        "CANDLE_ARCHIVE_STALE",
+        "CANDLE_ARCHIVE_READ_FAILED",
+        "CANDLE_ARCHIVE_SCOPE",
+        "CANDLE_ARCHIVE_CONFLICT",
+        "CANDLE_ARCHIVE_PAYLOAD_INVALID",
+        "CANDLE_ARCHIVE_PAYLOAD_BOUND",
+        "CANDLE_ARCHIVE_BAR_INVALID",
+        "CANDLE_ARCHIVE_ROW_INVALID",
+        "CANDLE_ARCHIVE_ROW_BOUND",
+        "CANDLE_ARCHIVE_CLOCK_REGRESSION",
+        "CONTRACT_CATALOG_STALE",
+        "STRATEGY_PRODUCER_MARKET_UNAVAILABLE",
+        "STRATEGY_PRODUCER_FILTERS_INVALID",
+        "STRATEGY_PRODUCER_MARKET_SCOPE_MISMATCH",
+        "STRATEGY_PRODUCER_ACCOUNT_SCOPE_MISMATCH",
+        "STRATEGY_PRODUCER_CATALOG_RULE_MISMATCH",
+        "STRATEGY_PRODUCER_VENUE_FACTS_REQUIRED",
+        "STRATEGY_PRODUCER_DEPLOYMENT_CHANGED",
+        "STRATEGY_PRODUCER_EXPIRED_BEFORE_COMMIT",
+        "SIZING_STALE_FACTS",
+        "SIZING_FUTURE_FACTS",
+        "EXECUTION_FENCED",
+        "ADMISSION_BUDGET_UNAVAILABLE",
+        "ACCOUNT_RISK_CAPACITY_UNAVAILABLE",
+        "EXISTING_SYMBOL_POSITION",
+    }
+)
+
+
+def _batch_diagnostic(result, source):
+    """One bounded, identity-free summary, not a health/permission decision.
+
+    NO_SETUP is kept separate from unknown data, stale facts and exceptions.
+    Failed scans cannot become successful scans through this reporting path.
+    The task's latest code is durable; journald receives only aggregate labels.
+    """
+    try:
+        details = result.get("diagnostics")
+        details = details if type(details) is dict else {}
+        waits, failures = Counter(), Counter()
+        truncated = False
+        values = details.get("typed_candidate_waits", [])
+        values = values if type(values) is list else []
+        truncated |= len(values) > 100
+        for value in values[:100]:
+            value = value if type(value) is dict else {}
+            clean = typed_candidate_wait(
+                {
+                    "status": "DEFERRED",
+                    "execution_authorized": False,
+                    "reason": value.get("reason"),
+                    "observation": (
+                        None
+                        if value.get("observation") == "WAIT"
+                        else value.get("observation")
+                    ),
+                }
+            )
+            waits[(clean["category"], clean["observation"], clean["reason"])] += 1
+        values = details.get("failures", [])
+        values = values if type(values) is list else []
+        # Up to one consume failure plus one ACK failure per attempted task.
+        truncated |= len(values) > 200
+        for value in values[:200]:
+            value = value if type(value) is dict else {}
+            stage, code = value.get("stage"), value.get("error_code")
+            stage = (
+                stage
+                if type(stage) is str
+                and stage
+                in {
+                    "CLAIM",
+                    "READ",
+                    "CONTEXT_POLICY",
+                    "CONTEXT",
+                    "CONSUME",
+                    "CONTEXT_RESOLUTION",
+                    "ACK",
+                }
+                else "UNKNOWN"
+            )
+            code = (
+                code
+                if type(code) is str and code in _BATCH_FAILURE_CODES
+                else "ENTRY_UNAVAILABLE"
+            )
+            failures[(stage, code)] += 1
+        signals = result.get("signals")
+        status = result.get("status")
+        payload = {
+            "component": "typed-entry-batch",
+            "source": source
+            if type(source) is str and source in {"quant", "tv_bridge", "s3"}
+            else "UNKNOWN",
+            "status": status
+            if type(status) is str and status in {"COMPLETED", "BLOCKED", "BUSY"}
+            else "UNKNOWN",
+            "processed": min(100, len(signals)) if type(signals) is dict else 0,
+            "wait_counts": [
+                {
+                    "stage": "CANDIDATE",
+                    "category": category,
+                    "observation": observation,
+                    "reason": reason,
+                    "count": count,
+                }
+                for (category, observation, reason), count in sorted(waits.items())
+            ],
+            "failure_counts": [
+                {"stage": stage, "reason": reason, "count": count}
+                for (stage, reason), count in sorted(failures.items())
+            ],
+            "truncated": truncated or (type(signals) is dict and len(signals) > 100),
+        }
+        print(json.dumps(payload, separators=(",", ":")), flush=True)
+    except Exception:  # noqa: BLE001,S110 - neither malformed diagnostics nor stdout may stop dispatch
         pass
 
 
@@ -313,6 +467,7 @@ def _real_producer(connect, *, config, source, stop, guard, reader, private):
     from services.v2_liquidity_context import LiveDepth
     from services.v2_strategy_account_facts import SandboxStrategyAccountFacts
     from services.v2_strategy_candidate_producer import CandidateProducer
+    from services.v2_strategy_market_demand import BoundedMarketDemand
     from services.v2_strategy_signal_maintenance import MaintainedEntryStore
     from services.v2_testnet_daemon_entry import PrivateRatePermit
     from v2_core import entry_controls, liquidity_controls
@@ -418,6 +573,9 @@ def _real_producer(connect, *, config, source, stop, guard, reader, private):
         store_factory=MaintainedEntryStore,
         market_max_age_ms=min(
             90000, MarketPolicy.read(connect, "SANDBOX").context_max_age_ms
+        ),
+        market_refresh=BoundedMarketDemand(
+            connect, binding=binding, guard=guard, stop=stop
         ),
     ), public
 
@@ -526,6 +684,7 @@ def typed_runtime_job(stop, config, source):
             store_factory=MaintainedEntryStore,
         )
         _history_diagnostic(result, source)
+        _batch_diagnostic(result, source)
         if stop.is_set():
             return "STOPPED"
         runtime = _dispatch_runtime(

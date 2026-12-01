@@ -14,7 +14,11 @@ from dataclasses import asdict, dataclass
 from services.v2_execution_guard import create_execution_guard
 from services.v2_management_runtime import ManagementBinding
 from v2_core.account_risk import AccountScope
-from v2_core.scheduling import StrategyScheduler, diagnostic_code
+from v2_core.scheduling import (
+    TYPED_NO_SETUP_REASONS,
+    StrategyScheduler,
+    diagnostic_code,
+)
 from v2_core.session_lock import session_advisory_lock
 from v2_core.strategy import StrategyScope
 from v2_core.strategy_entry_store import StrategyEntryStore
@@ -30,16 +34,7 @@ from v2_core.strategy_signal_window import deployment_history_page, history_prog
 
 _SOURCES = frozenset({"s2", "s3", "tv_bridge", "quant"})
 _COMPLETE = frozenset({"PREPARED", "EXISTING_ORDER", "IGNORED", "EXPIRED"})
-_NO_SETUP_REASONS = frozenset(
-    {
-        "VOLATILITY_LIMIT",
-        "VOLUME_UNCONFIRMED",
-        "FLOW_UNCONFIRMED",
-        "EXTENSION_LIMIT",
-        "BREAKOUT_BUFFER_UNCONFIRMED",
-        "STRUCTURE_UNCONFIRMED",
-    }
-)
+_NO_SETUP_REASONS = TYPED_NO_SETUP_REASONS
 
 
 def _cursor(connect, scope, source):
@@ -74,7 +69,7 @@ def _bounds(limit, budget_ms, history_page_size, history_budget_ms):
         type(value) is not int
         for value in (limit, budget_ms, history_page_size, history_budget_ms)
     ) or not (
-        1 <= limit <= 20
+        1 <= limit <= 100
         and 100 <= budget_ms <= 60000
         and 1 <= history_page_size <= 200
         and 100 <= history_budget_ms <= 5000
@@ -283,7 +278,10 @@ def run_entry_work(
             raise ValueError("STRATEGY_ENTRY_NETWORK_CONTEXT_FORBIDDEN")
 
         queue = StrategyScheduler(
-            worker, context_provider=no_context, context_required=lambda _: False
+            worker,
+            context_provider=no_context,
+            context_required=lambda _: False,
+            typed_candidate_diagnostics=candidate_producer is not None,
         )
         if deployment_window:
             # Explicit typed-only bounded claim windows; legacy schedulers keep
@@ -340,7 +338,7 @@ def run_entry_work(
                 }
         wait_reasons = {
             value["signal_id"]: value["reason"]
-            for key in ("typed_waits", "reconciliation_waits")
+            for key in ("typed_waits", "reconciliation_waits", "typed_candidate_waits")
             for value in diagnostics.get(key, [])
         }
         wait_reasons.update(expected_waits)

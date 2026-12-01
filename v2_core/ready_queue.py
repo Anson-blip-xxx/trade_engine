@@ -79,7 +79,60 @@ BOUNDED_TASKS_CTE = """bounded_tasks AS MATERIALIZED (
 BOUNDED_TASKS_SOURCE = "bounded_tasks q JOIN v2_strategy_tasks t ON t.ctid=q.task_tid"
 
 
-def bounded_claim_page(conn, *, consumer, source, environment, now, mode, size=100):
+def bounded_discovery_page(conn, *, consumer, source, environment, now, size=100):
+    """Read a physical live-input page before task probes, with a durable wrap.
+
+    This cursor is independent of claiming and never certifies completion. Late
+    commits behind it are found on the next wrap. Insertions and this checkpoint
+    must commit in the same transaction, so a failed insertion cannot lose work.
+    """
+    if type(size) is not int or not 1 <= size <= 200 or type(now) is not int or now < 0:
+        raise ValueError("BOUNDED_DISCOVERY_PAGE_REQUIRED")
+    key = (consumer, source, environment)
+    conn.execute(
+        "INSERT INTO v2_strategy_claim_cursors(consumer,source,environment) "
+        "VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",
+        key,
+    )
+    expiry, identity = conn.execute(
+        "SELECT discovery_expiry_ms,discovery_signal_id FROM v2_strategy_claim_cursors "
+        "WHERE (consumer,source,environment)=(%s,%s,%s) FOR UPDATE",
+        key,
+    ).fetchone()
+    after = expiry is not None and expiry > now
+    rows = conn.execute(
+        "SELECT signal_id,((snapshot->>'expires_at_ms')::bigint) AS expiry "
+        "FROM v2_inbound_signals WHERE source=%s AND environment=%s "
+        "AND ((snapshot->>'expires_at_ms')::bigint)>%s "
+        + (
+            "AND (((snapshot->>'expires_at_ms')::bigint),signal_id)>(%s,%s::uuid) "
+            if after
+            else ""
+        )
+        + "ORDER BY ((snapshot->>'expires_at_ms')::bigint),signal_id LIMIT %s",
+        (source, environment, now, *((expiry, identity) if after else ()), size),
+    ).fetchall()
+    next_cursor = (rows[-1][1], rows[-1][0]) if len(rows) == size else (None, None)
+    conn.execute(
+        "UPDATE v2_strategy_claim_cursors SET discovery_expiry_ms=%s,discovery_signal_id=%s,"
+        "updated_at=clock_timestamp() WHERE (consumer,source,environment)=(%s,%s,%s)",
+        (*next_cursor, *key),
+    )
+    return [row[0] for row in rows]
+
+
+def checkpoint_claim_live(conn, *, consumer, source, environment, cursor):
+    """Non-authoritative progress, in the same transaction as the task claim."""
+    conn.execute(
+        "UPDATE v2_strategy_claim_cursors SET live_expiry_ms=%s,live_signal_id=%s,"
+        "updated_at=clock_timestamp() WHERE (consumer,source,environment)=(%s,%s,%s)",
+        (*cursor, consumer, source, environment),
+    )
+
+
+def bounded_claim_page(
+    conn, *, consumer, source, environment, now, mode, size=100, advance_live=True
+):
     """Two independent seek windows; cursors are hints, never task authority.
 
     The live lane prevents an old, large ready set from delaying current input.
@@ -96,6 +149,7 @@ def bounded_claim_page(conn, *, consumer, source, environment, now, mode, size=1
         or not 1 <= size <= 200
         or type(now) is not int
         or now < 0
+        or type(advance_live) is not bool
     ):
         raise ValueError("BOUNDED_CLAIM_PAGE_REQUIRED")
     key = (consumer, source, environment)
@@ -139,13 +193,24 @@ def bounded_claim_page(conn, *, consumer, source, environment, now, mode, size=1
         "UPDATE v2_strategy_claim_cursors SET live_expiry_ms=%s,live_signal_id=%s,"
         "ready_signal_id=%s,prefer_history=%s,updated_at=clock_timestamp() "
         "WHERE (consumer,source,environment)=(%s,%s,%s)",
-        (*next_live, next_ready, not prefer_history, *key),
+        (
+            *(next_live if advance_live else (expiry, live_id)),
+            next_ready,
+            not prefer_history,
+            *key,
+        ),
     )
     live_ids = [row[0] for row in live]
     history_ids = [row[0] for row in history]
     return {
         "signal_ids": list(dict.fromkeys(live_ids + history_ids)),
         "preferred_ids": history_ids if prefer_history else live_ids,
+        "prefer_history": prefer_history,
+        "live_ids": live_ids,
+        "history_ids": history_ids,
+        "live_positions": {str(row[0]): (row[1], row[0]) for row in live},
+        "live_tail": next_live,
+        "live_checkpoint": (expiry, live_id) if live_after else (None, None),
         "live_scanned": len(live),
         "history_scanned": len(history),
     }

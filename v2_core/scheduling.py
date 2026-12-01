@@ -19,6 +19,8 @@ from v2_core.ready_queue import (
     READY_CTE,
     READY_SOURCE,
     bounded_claim_page,
+    bounded_discovery_page,
+    checkpoint_claim_live,
     queue_mode,
 )
 
@@ -56,6 +58,90 @@ CANDIDATE_CONTEXT_WAITS = {
     "ENTRY_STRUCTURE_CONTEXT_EXPIRED": "CANDIDATE_CONTEXT_EXPIRED",
 }
 TERMINAL_CONTEXT_FAILURES = frozenset({"SHORT_RATIO_MISSING", "SHORT_RATIO_STALE"})
+
+# Explicit producer observations, not exception text or an execution permit.
+# These labels occupy the task's existing latest-error field only; no per-scan
+# history is added. They must never be used as retry/backoff or terminal proof.
+TYPED_NO_SETUP_REASONS = frozenset(
+    {
+        "VOLATILITY_LIMIT",
+        "VOLUME_UNCONFIRMED",
+        "FLOW_UNCONFIRMED",
+        "EXTENSION_LIMIT",
+        "BREAKOUT_BUFFER_UNCONFIRMED",
+        "STRUCTURE_UNCONFIRMED",
+    }
+)
+_TYPED_WAIT_REASONS = {
+    "NO_SETUP": ("NO_SETUP", TYPED_NO_SETUP_REASONS),
+    "UNKNOWN": (
+        "DATA_MISSING",
+        frozenset(
+            {
+                "STRUCTURE_WARMUP",
+                "TAKER_FLOW_UNAVAILABLE",
+                "VOLUME_BASELINE_UNAVAILABLE",
+                "ZERO_ATR",
+            }
+        ),
+    ),
+    "NO_BUDGET": (
+        "SIZING_REFUSED",
+        frozenset(
+            {
+                "DEPLOYMENT_NOT_EVALUABLE",
+                "REFERENCE_PRICE_DRIFT",
+                "INVALID_STOP_TICK",
+                "VENUE_PRICE_LIMIT",
+                "STOP_DISTANCE_LIMIT",
+                "PRICE_ENVELOPE_CROSSES_STOP",
+                "NO_USABLE_BUDGET",
+                "BELOW_VENUE_MINIMUM",
+                "LEVERAGE_LIQUIDITY_LIMIT",
+                "LEVERAGE_MARGIN_UNSAFE",
+            }
+        ),
+    ),
+}
+_TYPED_PLAIN_WAITS = {
+    "STRATEGY_PRODUCER_STOPPED": "CONTROL_WAIT",
+    "STRATEGY_PRODUCER_NON_ENTRY_SIGNAL": "CONTROL_WAIT",
+    "STRATEGY_PRODUCER_SIGNAL_NOT_CURRENT": "FACTS_EXPIRED",
+    "STRATEGY_PRODUCER_DEPLOYMENT_DISABLED": "CONTROL_WAIT",
+    "STRATEGY_PRODUCER_WAIT_CLOSED_MINUTE": "DATA_PENDING",
+    "STRATEGY_PRODUCER_MARKET_STALE": "FACTS_EXPIRED",
+    "STRATEGY_PRODUCER_FACTS_EXPIRED": "FACTS_EXPIRED",
+    "STRATEGY_FROZEN_CANDIDATE_REQUIRED": "DATA_PENDING",
+    "STRATEGY_CANDIDATE_NOT_YET_CURRENT": "DATA_PENDING",
+}
+
+
+def typed_candidate_wait(outcome):
+    """Bounded typed observation vocabulary; never sanitize an exception to OK."""
+    if (
+        type(outcome) is not dict
+        or outcome.get("status") != "DEFERRED"
+        or outcome.get("execution_authorized") is not False
+    ):
+        return None
+    reason, observation = outcome.get("reason"), outcome.get("observation")
+    category = None
+    if type(observation) is str and observation in _TYPED_WAIT_REASONS:
+        candidate_category, reasons = _TYPED_WAIT_REASONS[observation]
+        if type(reason) is str and reason in reasons:
+            category = candidate_category
+    elif observation is None and type(reason) is str:
+        category = _TYPED_PLAIN_WAITS.get(reason)
+        observation = "WAIT"
+    if category is None:
+        reason, observation, category = "UNCLASSIFIED", "UNKNOWN", "UNCLASSIFIED"
+    return {
+        "stage": "CANDIDATE",
+        "observation": observation,
+        "category": category,
+        "reason": reason,
+        "task_code": f"TYPED_WAIT_{observation}_{reason}",
+    }
 
 
 def candidate_wait_reason(exc, *, stage):
@@ -112,6 +198,7 @@ class StrategyScheduler:
         actionable_events=None,
         monotonic=time.monotonic,
         context_failure_attempts=2,
+        typed_candidate_diagnostics=False,
     ):
         context_required = (
             (lambda _: True) if context_required is None else context_required
@@ -138,6 +225,18 @@ class StrategyScheduler:
         ):
             raise ValueError("explicit actionable event contract required")
         self.actionable_events = actionable_events
+        if type(typed_candidate_diagnostics) is not bool or (
+            typed_candidate_diagnostics
+            and (
+                getattr(worker, "requires_audited_expiry", False) is not True
+                or actionable_events is not None
+            )
+        ):
+            # error_code is part of the optional actionable-events filter. The
+            # typed producer lane has no such filter; never add metadata where
+            # its presence could change legacy selection/recovery behavior.
+            raise ValueError("TYPED_DIAGNOSTICS_UNFILTERED_TYPED_WORKER_REQUIRED")
+        self.typed_candidate_diagnostics = typed_candidate_diagnostics
         if (
             type(context_failure_attempts) is not int
             or not 2 <= context_failure_attempts <= 20
@@ -757,6 +856,8 @@ class StrategyScheduler:
         deadline = None if budget_ms is None else self.monotonic() + budget_ms / 1000
         worker, consumer = self.worker, self.worker.scope.consumer
         now = worker.runtime._now()
+        bounded_claims = getattr(self, "bounded_claims", False) is True
+        bounded_hot_discovery = bounded_claims and hot_only
         # Hot discovery is indexed by expiry, never by a received-at cursor.
         # Thus late commits of still-valid signals are found every cycle. Full
         # anti-entropy remains necessary for old decisions and expired audits;
@@ -793,7 +894,24 @@ class StrategyScheduler:
                 if paged
                 else None
             )
-            if paged:
+            if bounded_hot_discovery:
+                live_page = bounded_discovery_page(
+                    conn,
+                    consumer=consumer,
+                    source=worker.source,
+                    environment=worker.scope.environment,
+                    now=now,
+                )
+                diagnostics["hot_discovery_scanned"] = len(live_page)
+                # The physical input bound precedes the task membership probe.
+                # A composite seek is robust to stale per-consumer statistics;
+                # nearest successor is not membership, hence exact equality.
+                pending = """SELECT p.signal_id FROM unnest(%s::uuid[]) p(signal_id)
+                    WHERE (SELECT t.signal_id FROM v2_strategy_tasks t
+                        WHERE t.consumer=%s AND t.signal_id>=p.signal_id
+                        ORDER BY t.signal_id LIMIT 1) IS DISTINCT FROM p.signal_id"""
+                pending_args = (live_page, consumer)
+            elif paged:
                 self._history_budget(conn, started, budget_ms)
                 history_phase("DISCOVERY_WRITE", scanned=len(page))
                 pending = """SELECT p.signal_id FROM unnest(%s::uuid[]) p(signal_id)
@@ -840,7 +958,7 @@ class StrategyScheduler:
                     now,
                     now,
                     list(self.priority_events),
-                    limit,
+                    100 if bounded_hot_discovery else limit,
                 ),
             )
             if paged:
@@ -879,7 +997,6 @@ class StrategyScheduler:
             return results
         mode, mode_reason = queue_mode(self._connect)
         diagnostics["queue_source"] = {"mode": mode, "reason": mode_reason}
-        bounded_claims = getattr(self, "bounded_claims", False) is True
         ready_cte = (
             BOUNDED_TASKS_CTE
             if bounded_claims
@@ -895,7 +1012,14 @@ class StrategyScheduler:
             if mode == "READY" and not bounded_claims
             else "t.completed_at IS NULL"
         )
-        for _ in range(limit):
+        claim_page = None
+        claim_page_reads = 0
+        # Reuse physical identities within a batch; each claim still reads and
+        # locks the canonical task anew. At most four windows may be inspected,
+        # even when every row is leased, already complete or belongs elsewhere.
+        for _ in range(limit + (3 if bounded_claims else 0)):
+            if len(results) >= limit:
+                break
             if drain_requested(stop_requested):
                 diagnostics["stop_reason"] = "STOP_REQUESTED"
                 break
@@ -911,18 +1035,17 @@ class StrategyScheduler:
                 self._claim_attempt(diagnostics, bounded_claims),
                 self._connect() as conn,
             ):
-                claim_page = (
-                    bounded_claim_page(
+                if bounded_claims and claim_page is None:
+                    claim_page = bounded_claim_page(
                         conn,
                         consumer=consumer,
                         source=worker.source,
                         environment=worker.scope.environment,
                         now=worker.runtime._now(),
                         mode=mode,
+                        advance_live=False,
                     )
-                    if bounded_claims
-                    else None
-                )
+                    claim_page_reads += 1
                 if claim_page is not None:
                     diagnostics["claim_window"] = {
                         key: claim_page[key]
@@ -931,11 +1054,22 @@ class StrategyScheduler:
                 key_filter = "AND t.signal_id=q.signal_id " if bounded_claims else ""
                 physical_column = ",t.ctid AS task_tid" if bounded_claims else ""
                 update_locator = "AND t.ctid=due.task_tid" if bounded_claims else ""
-                lane_order = (
-                    "CASE WHEN t.signal_id=ANY(%s::uuid[]) THEN 0 ELSE 1 END,"
+                # The checkpoint order is (expiry, identity), not arrival time.
+                # Keep the bounded tie-break consistent with that seek even if
+                # task insertion timestamps follow a different catalog order.
+                tail_order = (
+                    "t.signal_id,t.next_attempt_at"
                     if bounded_claims
-                    else ""
+                    else "t.next_attempt_at,t.signal_id"
                 )
+                # At least one out of each five attempts reserves historical
+                # recovery. Small batches alternate across persisted windows.
+                history_turn = bounded_claims and (
+                    (len(results) == 0 and claim_page["prefer_history"])
+                    or (limit >= 5 and len(results) % 5 == 4)
+                )
+                lane_order = ""
+                lane_args = ()
                 decision_member = (
                     "(SELECT d.signal_id FROM v2_strategy_decisions d "
                     "WHERE d.consumer=%s AND d.signal_id>=t.signal_id "
@@ -952,6 +1086,30 @@ class StrategyScheduler:
                     else "EXISTS (SELECT 1 FROM v2_strategy_decisions d "
                     "WHERE d.consumer=t.consumer AND d.signal_id=t.signal_id)"
                 )
+                if bounded_claims:
+                    if history_turn:
+                        lane_order = (
+                            "CASE WHEN t.signal_id=ANY(%s::uuid[]) AND "
+                            "((s.snapshot->>'expires_at_ms')::bigint<=%s OR "
+                            + decision_priority
+                            + ") THEN 0 "
+                            "WHEN t.signal_id=ANY(%s::uuid[]) THEN 1 ELSE 2 END,"
+                        )
+                        lane_args = (
+                            claim_page["history_ids"],
+                            worker.runtime._now(),
+                            claim_page["live_ids"],
+                        )
+                    else:
+                        lane_order = (
+                            "CASE WHEN t.signal_id=ANY(%s::uuid[]) THEN 0 ELSE 1 END,"
+                        )
+                        lane_args = (claim_page["live_ids"],)
+                    lane_order += (
+                        "CASE WHEN t.signal_id=ANY(%s::uuid[]) AND t.attempts=0 "
+                        "THEN 0 ELSE 1 END,"
+                    )
+                    lane_args += (claim_page["live_ids"],)
                 row = conn.execute(
                     f"""WITH {ready_cte} due AS (
                     SELECT t.signal_id{physical_column} FROM {task_source}
@@ -971,7 +1129,7 @@ class StrategyScheduler:
                             THEN CASE WHEN t.error_code=ANY(%s::text[]) THEN 1 ELSE 2 END
                         ELSE 3 END,
                         CASE WHEN s.snapshot->>'signal'=ANY(%s::text[]) THEN 0 ELSE 1 END,
-                        (s.snapshot->>'expires_at_ms')::bigint,t.next_attempt_at,t.signal_id LIMIT 1
+                        (s.snapshot->>'expires_at_ms')::bigint,{tail_order} LIMIT 1
                     FOR UPDATE OF t SKIP LOCKED)
                     UPDATE v2_strategy_tasks t SET attempts=attempts+1,lease_token=%s,
                     lease_until=clock_timestamp()+%s*interval '1 second'
@@ -991,7 +1149,7 @@ class StrategyScheduler:
                         not hot_only or self.actionable_events is None,
                         list(self.actionable_events or ()),
                         consumer,
-                        *((claim_page["preferred_ids"],) if bounded_claims else ()),
+                        *lane_args,
                         worker.runtime._now(),
                         worker.runtime._now(),
                         sorted(JEV_CONTINUATION_CODES),
@@ -1001,8 +1159,36 @@ class StrategyScheduler:
                         consumer,
                     ),
                 ).fetchone()
+                if bounded_claims:
+                    if row is None:
+                        # Only an exhausted/unclaimable window advances past
+                        # its tail. A failed transaction rolls this hint back.
+                        checkpoint_claim_live(
+                            conn,
+                            consumer=consumer,
+                            source=worker.source,
+                            environment=worker.scope.environment,
+                            cursor=claim_page["live_tail"],
+                        )
+                    elif row[0] in claim_page["live_positions"]:
+                        # Do not skip the other 99 live inputs after claiming
+                        # one. Next disposable job resumes after real progress.
+                        cursor = claim_page["live_positions"][row[0]]
+                        previous = claim_page["live_checkpoint"]
+                        if previous[0] is None or cursor > previous:
+                            checkpoint_claim_live(
+                                conn,
+                                consumer=consumer,
+                                source=worker.source,
+                                environment=worker.scope.environment,
+                                cursor=cursor,
+                            )
+                            claim_page["live_checkpoint"] = cursor
             metrics["claim_ms"] += (time.perf_counter() - claimed_at) * 1000
             if row is None:
+                if bounded_claims and claim_page_reads < 4:
+                    claim_page = None
+                    continue
                 diagnostics["stop_reason"] = (
                     "NO_DUE_TASK_IN_WINDOW" if bounded_claims else "NO_DUE_TASK"
                 )
@@ -1177,6 +1363,15 @@ class StrategyScheduler:
                     metrics["context_ms"] += (time.perf_counter() - context_at) * 1000
                 else:
                     metrics["consume_ms"] += (time.perf_counter() - consuming_at) * 1000
+            observation = (
+                typed_candidate_wait(outcome)
+                if self.typed_candidate_diagnostics and error is None
+                else None
+            )
+            if observation is not None:
+                diagnostics.setdefault("typed_candidate_waits", []).append(
+                    {"signal_id": signal_id, **observation}
+                )
             if (
                 getattr(worker, "requires_audited_expiry", False)
                 and error is None
@@ -1313,7 +1508,19 @@ class StrategyScheduler:
                         next_attempt_at=clock_timestamp()+%s*interval '1 second',
                         lease_token=NULL,lease_until=NULL,error_code=%s
                         WHERE t.consumer=%s AND t.signal_id=%s AND t.lease_token=%s""",
-                        (delay, continuation or error, consumer, signal_id, token),
+                        (
+                            delay,
+                            continuation
+                            or error
+                            or (
+                                observation["task_code"]
+                                if observation is not None
+                                else None
+                            ),
+                            consumer,
+                            signal_id,
+                            token,
+                        ),
                     )
             except Exception as exc:  # noqa: BLE001 - lease expiry retries lost scheduling acknowledgement
                 results[signal_id] = "UNAVAILABLE"

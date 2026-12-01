@@ -7,6 +7,7 @@ wall-time isolation remain the caller's responsibility. This bridge does not
 submit orders, acquire credentials, invent legacy scores, or scan the universe.
 """
 
+import json
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from uuid import UUID
@@ -134,6 +135,7 @@ class CandidateProducer:
         guard=None,
         store_factory=StrategyEntryStore,
         market_max_age_ms=90000,
+        market_refresh=None,
     ):
         if (
             not callable(connect)
@@ -145,6 +147,10 @@ class CandidateProducer:
             or not callable(execution_reader)
             or not callable(getattr(stop, "is_set", None))
             or not callable(store_factory)
+            or (
+                market_refresh is not None
+                and not callable(getattr(market_refresh, "request", None))
+            )
         ):
             raise TypeError("STRATEGY_PRODUCER_PORTS_REQUIRED")
         if type(market_max_age_ms) is not int or not 1 <= market_max_age_ms <= 90000:
@@ -165,6 +171,7 @@ class CandidateProducer:
         self.store_factory = store_factory
         self.store = store_factory(connect)
         self.market_max_age_ms = market_max_age_ms
+        self.market_refresh = market_refresh
 
     @contextmanager
     def _read_connection(self):
@@ -241,12 +248,19 @@ class CandidateProducer:
             config["catalog_max_age_ms"]
         )
         rules = _rules(catalog["contracts"].get(snapshot["symbol"]), snapshot["symbol"])
-        frame = self.market.read_latest(
-            snapshot["symbol"],
-            closed_at_ms=state.now_ms // 60000 * 60000,
-            not_before_ms=snapshot["observed_at"],
-            max_age_ms=self.market_max_age_ms,
-        )
+        try:
+            frame = self.market.read_latest(
+                snapshot["symbol"],
+                closed_at_ms=state.now_ms // 60000 * 60000,
+                not_before_ms=snapshot["observed_at"],
+                max_age_ms=self.market_max_age_ms,
+            )
+        except ValueError as exc:
+            if str(exc) in {"CANDLE_ARCHIVE_STALE", "CANDLE_HISTORY_INCOMPLETE"}:
+                self._request_market_refresh(snapshot, str(exc))
+            # A hint is not data. Preserve the original error, even when the
+            # optional bounded request fails, expires or reaches capacity.
+            raise
         if type(frame) is not ClosedMarketBars or (
             frame.symbol != snapshot["symbol"]
             or frame.environment != state.environment
@@ -415,3 +429,41 @@ class CandidateProducer:
             "execution_authorized": False,
             **details,
         }
+
+    def _request_market_refresh(self, snapshot, reason):
+        if self.market_refresh is None:
+            return
+        try:
+            status = self.market_refresh.request(
+                snapshot["symbol"],
+                observed_at_ms=snapshot["observed_at"],
+                expires_at_ms=snapshot["expires_at_ms"],
+            )
+            if status not in {
+                "REQUESTED",
+                "ALREADY_REQUESTED",
+                "COOLDOWN",
+                "CAPACITY",
+                "BUSY",
+                "SIGNAL_NOT_CURRENT",
+                "STOPPED",
+            }:
+                status = "UNAVAILABLE"
+        except Exception:  # noqa: BLE001 - an optional hint cannot replace the market failure
+            status = "UNAVAILABLE"
+        try:
+            print(
+                json.dumps(
+                    {
+                        "component": "typed-market-refresh",
+                        "source": self.source,
+                        "market_reason": reason,
+                        "status": status,
+                        "execution_authorized": False,
+                    },
+                    separators=(",", ":"),
+                ),
+                flush=True,
+            )
+        except Exception:  # noqa: BLE001,S110 - diagnostics cannot control trading
+            pass

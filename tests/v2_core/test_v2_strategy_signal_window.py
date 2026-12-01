@@ -465,7 +465,10 @@ def test_discovery_commits_and_checkpoints_with_large_stale_decision_history(fen
         limit=1,
     )
     assert result["history_error"] is None
-    assert len(captured) == 1
+    # History discovery commits first. The typed hot lane now has its own
+    # bounded UUID page, so this recorder also observes its already-known page.
+    assert len(captured) == 2
+    assert captured[1][1] == []
     plan, discovered = captured[0]
     assert fresh <= set(discovered)
     lookups = [
