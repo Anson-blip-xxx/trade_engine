@@ -43,12 +43,14 @@ def connection_factory(dsn, *, schema, read_only=False):
             conn.execute("SET LOCAL statement_timeout TO '30s'")
             yield conn
 
-    def job_context():
+    def job_context(*, max_connections=4):
         # Opt-in only: ordinary callers retain fresh physical connections.
         # The finite typed job owns and closes every reusable socket.
         from v2_core.job_connections import JobConnectionFactory
 
-        return JobConnectionFactory(dsn, schema=schema, read_only=read_only)
+        return JobConnectionFactory(
+            dsn, schema=schema, read_only=read_only, max_connections=max_connections
+        )
 
     connect.job_context = job_context
     return connect

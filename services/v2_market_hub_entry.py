@@ -14,6 +14,10 @@ import time
 from functools import partial
 from http.client import HTTPSConnection
 
+from services.v2_market_cycle_connections import (
+    MarketCycleConnections,
+    MarketCycleShutdownFailed,
+)
 from services.v2_market_parallel_reads import MarketReadShutdownFailed
 from services.v2_quant_research import QuantResearch
 from services.v2_s3_candles import CORRECTED_VERSION, PRICE_VERSION, STRUCTURE_VERSION
@@ -50,6 +54,14 @@ def configured_certified_candles(environ=None):
     value = settings.get("V2_MARKET_CERTIFIED_CANDLES", "false")
     if type(value) is not str or value not in {"true", "false"}:
         raise ValueError("MARKET_CERTIFIED_CANDLES_MODE_INVALID")
+    return value == "true"
+
+
+def configured_pg_cycle_reuse(environ=None):
+    settings = os.environ if environ is None else environ
+    value = settings.get("V2_MARKET_PG_CYCLE_REUSE", "false")
+    if type(value) is not str or value not in {"true", "false"}:
+        raise ValueError("MARKET_PG_CYCLE_REUSE_MODE_INVALID")
     return value == "true"
 
 
@@ -129,12 +141,14 @@ def main(*, public_shadow=False):
     feature_version = configured_feature_version()
     collect_workers = configured_collect_workers()
     certified_candles = configured_certified_candles()
+    pg_cycle_reuse = configured_pg_cycle_reuse()
     if type(public_shadow) is not bool:
         raise ValueError("MARKET_PUBLIC_SHADOW_MODE_INVALID")
     if public_shadow and "V2_MARKET_FEATURE_VERSION" not in os.environ:
         raise ValueError("MARKET_PUBLIC_SHADOW_FEATURE_VERSION_REQUIRED")
     environment = "LIVE" if public_shadow else "SANDBOX"
     connect = deployment_database()
+    cycle_connect = MarketCycleConnections(connect, enabled=pg_cycle_reuse)
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
@@ -161,7 +175,7 @@ def main(*, public_shadow=False):
             ).fetchone()[0]:
                 raise ValueError("MARKET_HUB_ALREADY_RUNNING")
             hub = create_hub(
-                connect,
+                cycle_connect,
                 cache,
                 archive,
                 feature_version=feature_version,
@@ -174,19 +188,24 @@ def main(*, public_shadow=False):
                 # Loss of this session fences the writer; do not reconnect it.
                 lock.execute("SELECT 1")
                 try:
-                    policy = MarketPolicy.read(connect, environment)
-                    if (
-                        shutil.disk_usage("/var/lib/trade-engine-v2").free
-                        < policy.minimum_free_disk_gib * 1024**3
-                    ):
-                        raise ValueError("MARKET_DISK_RESERVE_REQUIRED")
-                    result = hub.run_once()
-                    interval = MarketPolicy.read(connect, environment).interval_ms
+                    with cycle_connect.cycle():
+                        policy = MarketPolicy.read(cycle_connect, environment)
+                        if (
+                            shutil.disk_usage("/var/lib/trade-engine-v2").free
+                            < policy.minimum_free_disk_gib * 1024**3
+                        ):
+                            raise ValueError("MARKET_DISK_RESERVE_REQUIRED")
+                        result = hub.run_once()
+                        interval = MarketPolicy.read(
+                            cycle_connect, environment
+                        ).interval_ms
                 except MarketReadShutdownFailed:
                     # A daemon read that failed bounded shutdown is never
                     # reused or overlapped with a new batch. Process exit lets
                     # systemd reclaim its sockets/threads before restarting.
                     raise SystemExit("MARKET_READ_SHUTDOWN_FAILED") from None
+                except MarketCycleShutdownFailed:
+                    raise SystemExit("MARKET_CYCLE_CLOSE_FAILED") from None
                 except Exception as exc:  # noqa: BLE001 - safe diagnostic code only
                     result = {"status": "RETRY", "reason": diagnostic_code(exc)}
                     interval = 5000

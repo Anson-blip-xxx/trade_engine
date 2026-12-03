@@ -877,3 +877,56 @@ CASE未复核当前原始期限，且排在最终freshness排序之前；因此�
 两库均已回收。初次只读SQL探针发现current_catalog是PG关键字，已改CTE别名并
 由真实PG回归覆盖；不能用先前纯stub通过代替SQL验收。下一次发布后仍须真实
 峰值cohort和完整quant窗口复核，不宣称本轮已彻底消除容量不足。
+
+### 完整 quant 窗口及 a92da6c 第二次发布
+
+c5f9d8a 的18:15–18:30完整窗口固定528个目录标的和528条信号，48次只读采样，
+无分页溢出/读失败/运行版本变化。528条均在原TTL内首试，但最后首试到18:27:40，
+延迟观测上界中位372.862秒、P95 713.130秒、最大753.331秒。仅421/528条在TTL
+内观察到数据层通过；107条未证明通过，其中49条只尝试1次、38条2次。最后
+129条任务仍为stale（其中22条此前通过过）；没有receipt/冻结候选，不能把
+“首试覆盖100%”写成“全流程通过”。同时所有528证书始终匹配，但90秒内新鲜
+头仅137–380个，且部分已刷新的标的重试仍等数分钟，剩余供给和调度问题明确存在。
+
+a92da6c 已提交、推送 feature/v2-architecture，发布目录
+`/opt/trade-engine-v2/releases/current-first-a92da6c-20261203`。
+原策略generation33→34 DRAINING，未决OPEN为空、旧controller进程及cgroup退出
+确认后切换market/controller软链接。新market PID934664/controller PID934669，
+实际cwd一致、NRestarts=0。管理CURRENT后generation35 ACTIVE，通过原生
+account-admin请求epoch52；实际路由已ACTIVE、blockers=[]。原策略config_digest、
+风险参数、原TTL、market policy、批次预算均未调整，没有新schema迁移。
+
+签名只读库存证据：RESOLV -3367、USUAL -6356、SHELL -2381，均有交易所
+条件止损单，普通挂单为空。SHELL是上一版18:30:15生成、18:30:31完成的自然
+OPEN FILLED，不是新版强制开仓；18:30:42 CATI在发送前SETTINGS检查失败、
+REJECTED/ABORTED、submission_sent=false，不能将其记为实际成交。管理交接
+期间短暂SOURCE_PROCESS_NOT_STOPPED按原流程等待完成，未直接修改实际路由。
+恢复后同绑定管理连续CLEAR，持仓退出/保护未被信号吞吐验收替代。
+
+接下来独立固定新版S3到达窗口和18:45–19:00完整quant窗口；不混用上一版、
+低负载或仅进程存活来宣称高峰消化能力已达标。
+
+新版S3 18:39–18:42完整到达854条（284.67/min），跟踪原TTL至18:44：852条
+有及时处理证据（694数据阶段通过、158 EVENT_END按规则IGNORED且receipt早于
+TTL），另2条10秒采样无法确认首试在TTL哪一侧，保留UNKNOWN；确定迟到0、
+最终未尝试0。全程无stale、无分页截断/读失败/进程或路由变更。延迟观测上界
+P50 13.562秒、P95 23.806秒、最大34.090秒。观察脚本最初时钟在任务查询前，
+因此对边界样本使用持久receipt复核，不能确认的2条不算通过；后续quant时钟
+改为任务SQL之后。此前失败窗口343.33/min，高于本窗，不能称同负载峰值100%。
+
+只读实测30次PG SELECT1独立事务：原物理连接每次重建中位5.149ms、总345.877ms；
+现有job-local factory每次新事务但复用socket中位0.943ms、总33.228ms。此为有限
+微基准，不是端到端吞吐承诺。行情50批报告quant.mode均OFF且elapsed=0，publication
+中位2107.5ms，因此本次publication耗时确非研究任务占用。计划仅为独立行情周期
+复用既有连接机制，仍保留每事务配置/commit/DISCARD及原daemon锁独立连接，
+完成测试和当前完整窗口后再单独发布，不能污染本轮quant验收。
+
+连接复用实现采用显式 `V2_MARKET_PG_CYCLE_REUSE=true`，默认关闭；每个行情
+cycle新建最多8连接的既有JobConnectionFactory，cycle结束全部关闭，下一cycle
+重新建立。不合并原事务，不缓存查询结果/风险许可；daemon独占锁仍使用原始
+独立连接。延迟进入旧cycle的lease、cycle外worker、fork、嵌套cycle均拒绝；
+worker未成功join或socket清理失败禁止下一cycle并交由systemd回收进程。
+218项隔离QA通过（25.71秒，`/tmp/v2-data-qa.BxjWTi`），覆盖8个真实PG并发后端、
+独立事务/会话重置、cycle结束后后端消失、下一cycle新PID、原独占锁不释放、
+HostBudget原子限额及管理额度保留。临时数据库已清理。QA在18:48:41–18:49:08
+默认优先级运行，与只读quant观察重叠，必须保留这一负载混杂因素。
