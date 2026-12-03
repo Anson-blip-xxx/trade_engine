@@ -313,7 +313,23 @@ class CandidateProducer:
         if initial.status != "CANDIDATE":
             return self._deferred(identity, initial.reason, observation=initial.status)
         # Account I/O is bounded by its port/process owner, never run in a DB tx.
-        facts = self.account(state, deployment, frame)
+        try:
+            facts = self.account(state, deployment, frame)
+        except ValueError as exc:
+            # Only this exact account-facts refusal is a normal candidate
+            # wait. Do not catch errors from market/sizing/execution/freeze,
+            # transport failures, or a subclass carrying the same text.
+            # No candidate, receipt or opening permission has been created.
+            if (
+                type(exc) is not ValueError
+                or str(exc) != "STRATEGY_FACTS_EXISTING_POSITION"
+            ):
+                raise
+            return self._deferred(
+                identity,
+                "STRATEGY_FACTS_EXISTING_POSITION",
+                observation="POSITION_WAIT",
+            )
         if type(facts) is not StrategySizingFacts:
             raise TypeError("STRATEGY_PRODUCER_TYPED_ACCOUNT_FACTS_REQUIRED")
         if facts.scope != self.binding.scope or facts.symbol != snapshot["symbol"]:

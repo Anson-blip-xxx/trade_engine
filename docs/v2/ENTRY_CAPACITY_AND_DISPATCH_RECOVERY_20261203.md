@@ -568,3 +568,76 @@ S3短TTL更紧，不以量化改善掩盖S3退化。未改任何策略/风险/fr
 契约及份额断言后重新跑，不删除权限、份额、到期或PREPARED立即让出等断言。
 随后五文件隔离PG **258 passed / 115.19秒**（`/tmp/v2-data-qa.OuWmcq`，
 QA数据库已回收），ruff及diff检查通过。准备同样受控重启并复测两类队列。
+
+容量提交580c313已推送，发布包`/opt/trade-engine-v2/releases/quant-capacity-580c313-20261203`。
+gen24 DRAINING、未决OPEN为空、旧cgroup消失后切换；PID3488809/NRestarts0。
+管理CURRENT后gen25 ACTIVE，申请epoch47；约11:23恢复47 ACTIVE/blockers=[]，
+实际进程白名单确认40/6000ms/retry3，原3仓及原生止损完整。量化实际批次
+40条约5.0–5.75秒，未以配置上限代替实测。策略config_digest未变。
+
+11:15全量528身份固定集合保留整个epoch46→47、容量20→40及受控发布等待，
+不冒充纯新配置的完整窗口。11:29:58.508（原11:30 expiry前1.492秒）528全部
+attempt>0、0lease、160已有重试；20个固定行情子集也在11:29:57全部已首次。
+**首次消费恢复不等于所有行情评估成功**：期末359 NO_SETUP（221量能/136结构/
+2主动流）、137仍CANDLE_ARCHIVE_STALE、14指标未知（12ATR/2taker）、15受控
+发布等待、1已有持仓、1报价漂移、1已attempt但当时无error记录。不能抹去后几类。
+新容量前固定77个stale任务全部获得重试；其中44已NO_SETUP、1ATR未知、32仍
+stale。20子集最终16 NO_SETUP、1发布等待、3stale；USELESS/SUI曾有同归档分区
+fresh观测但尚未再次领取，WLD当时归档仍陈旧。保留残余容量/行情时机边界，
+不宣称全部量化恢复、不把expiry后处理计入有效期内评估。
+
+行情证据口径复核：MarketPolicy.context_max_age_ms=90000，与执行min(90000,
+policy)一致；观察与ClosedMarketReader同用v2_market_candles_incremental的
+SANDBOX/symbol/open_ms分区，closed=max(open_ms)+60000且open_ms<当前分钟。
+该表无exchange/source_host列，不能伪称逐行独立host溯源；写端环境校验不等于
+历史每条来源证明。最新分钟fresh也不证明1440根完整或全策略通过。
+
+独立S3新容量第一轮探针未保留工具会话，输出不可恢复，明确废弃验收，不推断
+结果。结束该自有只读探针后重新固定11:27:21.727–11:30:21.727到达窗口，
+不按5秒年龄筛选、启动前输入另列，追踪全部原expiry；结果另补。
+
+另定位批次ENTRY_UNAVAILABLE误报：5条KMNO信号（S3/quant）实际固定错误
+STRATEGY_FACTS_EXISTING_POSITION，因11:16已有持仓正常拒绝重复开仓；均无
+lease/冻结candidate/decision/receipt。日志白名单遗漏及候选等待分类遗漏使
+整批BLOCKED，不是新锁或SQL异常。拟只在账户事实调用边界精确捕获原生
+ValueError固定码，转无授权候选等待；其他stage/异常类型/网络权限仍失败。
+
+## 新容量固定观测窗口与已有持仓等待修正
+
+独立S3固定窗口11:27:21.727–11:30:21.727，追踪至11:31:38.787：按窗口
+received_at和首次观测纳入393条非END信号，不再以5秒年龄删样本；393条均
+在原expiry前观察到canonical attempt，未尝试及准确时点未知均0。初见未
+attempt338条、尚无task273条全部及时；初见剩余TTL<=30秒47条、30–60秒198条、
+>60秒148条全部及时；50条曾在cursor后/head100外也及时。首次观察→尝试
+p50=5.076s/p95=20.174s/max30.301s；received_at→尝试p50=9.969s/p95=21.26s/
+max34.237s，最小确认到期余量11.646s。启动前166条另列，不混入393分母。
+最后一次到达轮询11:30:18.334，离窗口截止仍有3.393秒：这是固定**已观测**
+样本，不是全量到达普查、成交或盈利证明。同期S3共7批700次（非唯一），
+4批因ENTRY_UNAVAILABLE标BLOCKED，不能用393结果掩盖诊断缺陷。
+
+11:30:41.059又有自然s3 TREND_DOWN→causal-trend-v1 VVVUSDT意图，
+11:30:52.162 OPEN FILLED，2fills合计4.66。11:36签名只读确认VVV short4.66，
+BUY STOP_MARKET23.526、closePosition/reduceOnly=true且NEW；原KMNO/QNT/RESOLV
+3仓及保护仍在，普通挂单为空。未手工注入信号或强制下单。管理仍47 ACTIVE，
+未决OPEN为空；账户flatness读数因既有仓位显示BLOCKED不等于执行route被阻断。
+
+已有持仓修正限于CandidateProducer.prepare的self.account调用：仅
+type(exc) is ValueError且固定码STRATEGY_FACTS_EXISTING_POSITION转POSITION_WAIT，
+保留DEFERRED和execution_authorized=false，不冻结candidate/decision/receipt/
+intent，不改变重试、持仓约束或订单权限；entry_job只认精确无授权wait组合。
+typed诊断添加固定脱敏原因，不改全局异常白名单。其它stage、异常子类、网络、
+权限以及其它账户错误仍BLOCKED。纯组合268passed/4skipped/7deselected；
+随后根进程六文件隔离PG回归 **346 passed / 106.91秒**，包括7个新增真实PG
+场景及原candidate/entry/wait/prepared/runtime测试（`/tmp/v2-data-qa.ipTwxn`，
+QA数据库已回收）。精确账户拒绝不落候选/许可/订单、同批其它标的新PREPARED
+及已有PREPARED仍被派单器选取；假venue ACK仅是选择器验收，不称真实成交。
+权限/网络/子类及错误阶段均保留BLOCKED。Ruff、diff检查及独立审查通过。
+
+quant残余两条的独立归因：USELESS due11:26:06，同expiry stale队列排位
+106→38→16；SUI第一次排63→27后确获retry，第二次陈旧后排96→74。二者均
+无lease/completed且在原期限内eligible，排位前进而非新UUID跨越，未发现新
+排序饥饿bug。11:24–11:30的13批间距约24.7s，40满批保留retry11个，约
+26.7 retry/min；跨配置样本新增527次attempt=339首次+188重复。USELESS尾部
+需约35–40秒额外队列时间但已到原expiry，不能延长TTL补作验收。此窗口含
+旧容量和发布等待，不据此断言纯新容量稳态足够或不足；数据供给与重试时机
+仍需分别观察，不再为这两条做未经证据支持的排序改动。

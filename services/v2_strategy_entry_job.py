@@ -41,8 +41,9 @@ def _expected_candidate_wait(outcome):
     """A completed evaluation may refuse entry without a system failure.
 
     This is not a permission, terminal receipt or exception classifier. Only
-    the existing NO_SETUP vocabulary and one audited sizing refusal qualify;
-    other NO_BUDGET/data/control outcomes remain visible as blockers.
+    the existing NO_SETUP vocabulary, one audited sizing refusal and the
+    account reader's explicit existing-position wait qualify. Other budget,
+    data, control and exception outcomes remain visible as blockers.
     """
     if type(outcome) is not dict or outcome.get("status") != "DEFERRED":
         return None
@@ -54,6 +55,12 @@ def _expected_candidate_wait(outcome):
     if (
         outcome.get("observation") == "NO_BUDGET"
         and reason == "REFERENCE_PRICE_DRIFT"
+        and outcome.get("execution_authorized") is False
+    ):
+        return reason
+    if (
+        outcome.get("observation") == "POSITION_WAIT"
+        and reason == "STRATEGY_FACTS_EXISTING_POSITION"
         and outcome.get("execution_authorized") is False
     ):
         return reason
@@ -305,8 +312,8 @@ def run_entry_work(
                 ):
                     prepared = candidate_producer.prepare(signal_id)
                     if prepared.get("status") == "DEFERRED":
-                        # A proven NO_SETUP or explicit quote-drift refusal
-                        # completes evaluation, not the signal. Keep DEFERRED
+                        # A proven NO_SETUP, quote-drift refusal or existing
+                        # position wait completes evaluation, not the signal. Keep DEFERRED
                         # and its normal retry cadence; no receipt/permission
                         # is created. Unknown data, other sizing and ownership
                         # failures still block the operational classification.

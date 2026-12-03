@@ -75,6 +75,10 @@ TYPED_NO_SETUP_REASONS = frozenset(
 )
 _TYPED_WAIT_REASONS = {
     "NO_SETUP": ("NO_SETUP", TYPED_NO_SETUP_REASONS),
+    "POSITION_WAIT": (
+        "POSITION_WAIT",
+        frozenset({"STRATEGY_FACTS_EXISTING_POSITION"}),
+    ),
     "UNKNOWN": (
         "DATA_MISSING",
         frozenset(
