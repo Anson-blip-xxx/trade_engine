@@ -194,8 +194,20 @@ def test_pg_first_attempts_survive_many_disposable_short_jobs(database):
 
 
 @pytest.mark.parametrize("error", ["CANDLE_ARCHIVE_STALE", "CANDLE_HISTORY_INCOMPLETE"])
+@pytest.mark.parametrize(
+    "batch,cadence,retry_turns,history_turns",
+    [
+        (20, 5, [2, 7, 12, 17], [4, 9, 14, 19]),
+        (
+            40,
+            3,
+            [2, 5, 8, 11, 17, 20, 23, 26, 32, 35, 38],
+            [4, 9, 14, 19, 24, 29, 34, 39],
+        ),
+    ],
+)
 def test_pg_recovered_market_retries_keep_share_above_one_hundred_firsts(
-    database, error
+    database, error, batch, cadence, retry_turns, history_turns
 ):
     value = worker(database, deferred=True)
     with database() as conn:
@@ -223,12 +235,14 @@ def test_pg_recovered_market_retries_keep_share_above_one_hundred_firsts(
 
     value.consume = recovered_market
     selected = scheduler(value)
-    selected.market_retry_every = 5
-    result = list(selected.run_once(20, hot_only=True))
-    assert [n for n, item in enumerate(result) if item in retries] == [2, 7, 12, 17]
-    assert [n for n, item in enumerate(result) if item in old] == [4, 9, 14, 19]
-    assert sum(item in fresh for item in result) == 12
-    assert len(seen_recovered) == len(set(seen_recovered)) == 4
+    selected.market_retry_every = cadence
+    result = list(selected.run_once(batch, hot_only=True))
+    assert [n for n, item in enumerate(result) if item in retries] == retry_turns
+    assert [n for n, item in enumerate(result) if item in old] == history_turns
+    assert sum(item in fresh for item in result) == batch - len(retry_turns) - len(
+        history_turns
+    )
+    assert len(seen_recovered) == len(set(seen_recovered)) == len(retry_turns)
     with database() as conn:
         assert conn.execute(
             "SELECT min(attempts),max(attempts),count(error_code),count(lease_token) "

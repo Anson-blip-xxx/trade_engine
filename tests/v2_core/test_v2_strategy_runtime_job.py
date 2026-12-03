@@ -62,6 +62,7 @@ def test_release_source_dropin_is_work_capacity_not_trading_permission(monkeypat
     assert set(values) == {
         "V2_TYPED_QUANT_BATCH_LIMIT",
         "V2_TYPED_QUANT_BATCH_BUDGET_MS",
+        "V2_TYPED_QUANT_RETRY_EVERY",
         "V2_TYPED_TV_BATCH_LIMIT",
         "V2_TYPED_TV_BATCH_BUDGET_MS",
         "V2_TYPED_S3_BATCH_LIMIT",
@@ -82,11 +83,13 @@ def test_release_source_dropin_is_work_capacity_not_trading_permission(monkeypat
     )
     assert ports.job_args[0].entries_enabled is False
     assert ports.job_args[0].source_batches == (
-        ("quant", 20, 4000),
+        ("quant", 40, 6000),
         ("tv_bridge", 16, 4000),
         ("s3", 100, 25000),
     )
     assert values["V2_ENTRY_IDLE_MS"] == "100"
+    assert ports.job_args[0].quant_retry_every == 3
+    assert ports.job_args[0].selected_leverage == 2
 
 
 class Rows:

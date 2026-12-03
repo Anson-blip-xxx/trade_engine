@@ -532,3 +532,39 @@ lease及runtime集成源码；ruff和git diff --check通过。该结果是相关
 100行/1.147ms/106blocks，均Limit→typed_history_seek IndexScan，无Sort/
 SeqScan；未证明该路径当前退化，不扩大本次修复。开始受控发布并随后另做
 完整固定新到样本验收；所有短TTL及启动阶段漏项保留在分母。
+
+## fe248b0 发布与容量复验
+
+fe248b0已推送，执行发布包`/opt/trade-engine-v2/releases/live-work-fe248b0-20261203`。
+gen22 DRAINING后确认未决OPEN为空，停止旧PID/cgroup，再原子切换；新PID3428635、
+NRestarts=0。管理CURRENT后同配置gen23 ACTIVE，申请epoch46；途经恢复覆盖检查及
+SOURCE_PROCESS_NOT_STOPPED，未绕过检查，约11:08:3x实际46 ACTIVE/blockers=[]。
+管理已完成周期连续CLEAR，原QNT/RESOLV持仓和止损未变。市场/看板PID未变，
+overview200/436ms。11:16:25自然KMNOUSDT由s3 TREND_DOWN生成causal-trend-v1
+INTENT，11:16:36 OPEN FILLED，库内1fill数量7005；签名只读确认short7005、
+BUY STOP_MARKET0.02247，closePosition/reduceOnly=true且NEW。不是手工下单。
+
+S3探针11:08:57.933–11:11:57.933，追踪至11:12:39.372；预先定义首次收到年龄
+不超5秒的固定403条，全部expiry前attempt。剩余TTL<=30秒44条、30–60秒188条、
+>60秒171条；首次无task188条、曾在旧cursor后/head100外57条均按时。首次尝试
+观测延迟p50=5.083s/p95=15.156s/max20.189s。**这不是整个到达窗口全量100%**：
+口径审计113个年龄>5秒的已观察排除ID，111条为启动前旧输入，2条窗口内新增
+首次年龄5.025/5.027秒，无expiry前逐点证据，尽管事后有attempt仍计时点未知。
+403内另有5条启动前输入。严格已观察窗口内新增400条=398按时+2时点未知。
+下一探针改按固定received_at窗口纳入，不再用5秒年龄排除。
+
+量化旧11:00窗口固定20（10旧stale+10初次未尝试）在11:15终点全部已首次尝试，
+但仅9条NO_SETUP、1条UNKNOWN_ZERO_ATR、10条仍stale（2条attempt2、8条attempt1）。
+10条在原期限内至少两次实际CH最新完整分钟age<90秒且无lease，canonical尝试
+未推进：不能宣称量化验收通过。新11:15窗口一次物理LIMIT600核验528个唯一身份，
+11:18:42全部有task但仅108已尝试、420未尝试；独立20子集继续验证真实行情。
+
+容量候选仅quant20/4000ms→40/6000ms、retry_every5→3。原三源串行周期约20秒，
+20尝试通常仅12首次/4重试/4历史，首次吞吐几乎等于528/15min新增，无重试余量。
+新完整40尝试实测槽位21首次/11重试/8历史（首位历史时20/11/9）；历史优先，
+长期重试约26.7%而非1/3。预算可能截断，必须用实际处理数和三源完整轮回验收；
+S3短TTL更紧，不以量化改善掩盖S3退化。未改任何策略/风险/freshness/TTL/杠杆。
+候选首轮QA20passed/1failed，旧部署契约测试还期待原配置键和值；更新精确配置
+契约及份额断言后重新跑，不删除权限、份额、到期或PREPARED立即让出等断言。
+随后五文件隔离PG **258 passed / 115.19秒**（`/tmp/v2-data-qa.OuWmcq`，
+QA数据库已回收），ruff及diff检查通过。准备同样受控重启并复测两类队列。
