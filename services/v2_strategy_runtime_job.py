@@ -280,6 +280,8 @@ _BATCH_METRIC_BOUNDS = {
         3600000,
     ),
     "processed": 100,
+    "hot_discovery_rounds": 4,
+    "hot_discovery_scanned": 800,
 }
 _JOB_METRIC_BOUNDS = dict.fromkeys(
     ("elapsed_ms", "maintenance_ms", "scan_ms", "entry_ms", "dispatch_ms"), 3600000
@@ -389,6 +391,7 @@ def _batch_diagnostic(result, source):
                 if type(stage) is str
                 and stage
                 in {
+                    "HOT_DISCOVERY",
                     "CLAIM",
                     "READ",
                     "CONTEXT_POLICY",

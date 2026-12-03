@@ -802,6 +802,60 @@ class StrategyScheduler:
                 ),
             ).fetchone()[0]
 
+    def _insert_discovered(self, conn, *, pending, pending_args, now, limit):
+        """Insert a complete bounded page in the caller's cursor transaction."""
+        consumer = self.worker.scope.consumer
+        conn.execute(
+            f"""WITH undiscovered AS MATERIALIZED (
+            {pending})
+            INSERT INTO v2_strategy_tasks(consumer,signal_id)
+            SELECT %s,s.signal_id FROM undiscovered p
+            CROSS JOIN LATERAL (
+                SELECT i.signal_id,i.snapshot,i.received_at FROM v2_inbound_signals i
+                WHERE i.signal_id=p.signal_id OFFSET 0) s
+            ORDER BY CASE
+                WHEN (SELECT d.signal_id FROM v2_strategy_decisions d
+                    WHERE d.consumer=%s AND d.signal_id>=s.signal_id
+                    ORDER BY d.signal_id LIMIT 1)=s.signal_id THEN 0
+                WHEN (s.snapshot->>'observed_at')::bigint<=%s
+                    AND (s.snapshot->>'expires_at_ms')::bigint>%s THEN 1
+                ELSE 2 END,
+                CASE WHEN s.snapshot->>'signal'=ANY(%s::text[]) THEN 0 ELSE 1 END,
+                (s.snapshot->>'expires_at_ms')::bigint,s.received_at,s.signal_id
+            LIMIT %s ON CONFLICT DO NOTHING""",
+            (
+                *pending_args,
+                consumer,
+                consumer,
+                now,
+                now,
+                list(self.priority_events),
+                limit,
+            ),
+        )
+
+    def _discover_hot(self, conn, *, now):
+        """At most two 100-row physical reads; never commit the cursor alone."""
+        worker = self.worker
+        page = bounded_discovery_page(
+            conn,
+            consumer=worker.scope.consumer,
+            source=worker.source,
+            environment=worker.scope.environment,
+            now=now,
+        )
+        self._insert_discovered(
+            conn,
+            pending="""SELECT p.signal_id FROM unnest(%s::uuid[]) p(signal_id)
+                WHERE (SELECT t.signal_id FROM v2_strategy_tasks t
+                    WHERE t.consumer=%s AND t.signal_id>=p.signal_id
+                    ORDER BY t.signal_id LIMIT 1) IS DISTINCT FROM p.signal_id""",
+            pending_args=(page, worker.scope.consumer),
+            now=now,
+            limit=len(page),
+        )
+        return len(page)
+
     def run_once(
         self,
         limit=100,
@@ -895,22 +949,11 @@ class StrategyScheduler:
                 else None
             )
             if bounded_hot_discovery:
-                live_page = bounded_discovery_page(
-                    conn,
-                    consumer=consumer,
-                    source=worker.source,
-                    environment=worker.scope.environment,
-                    now=now,
+                diagnostics["hot_discovery_scanned"] = self._discover_hot(conn, now=now)
+                metrics.update(
+                    hot_discovery_rounds=1,
+                    hot_discovery_scanned=diagnostics["hot_discovery_scanned"],
                 )
-                diagnostics["hot_discovery_scanned"] = len(live_page)
-                # The physical input bound precedes the task membership probe.
-                # A composite seek is robust to stale per-consumer statistics;
-                # nearest successor is not membership, hence exact equality.
-                pending = """SELECT p.signal_id FROM unnest(%s::uuid[]) p(signal_id)
-                    WHERE (SELECT t.signal_id FROM v2_strategy_tasks t
-                        WHERE t.consumer=%s AND t.signal_id>=p.signal_id
-                        ORDER BY t.signal_id LIMIT 1) IS DISTINCT FROM p.signal_id"""
-                pending_args = (live_page, consumer)
             elif paged:
                 self._history_budget(conn, started, budget_ms)
                 history_phase("DISCOVERY_WRITE", scanned=len(page))
@@ -930,39 +973,14 @@ class StrategyScheduler:
                     *((now,) if not reconcile else ()),
                     consumer,
                 )
-            # Force an ordered (consumer, signal_id) seek even when stale
-            # cardinality estimates prefer the recent-decision index. A nearest
-            # successor is not membership: the outer equality is essential.
-            conn.execute(
-                f"""WITH undiscovered AS MATERIALIZED (
-                {pending})
-                INSERT INTO v2_strategy_tasks(consumer,signal_id)
-                SELECT %s,s.signal_id FROM undiscovered p
-                CROSS JOIN LATERAL (
-                    SELECT i.signal_id,i.snapshot,i.received_at FROM v2_inbound_signals i
-                    WHERE i.signal_id=p.signal_id OFFSET 0) s
-                ORDER BY CASE
-                    WHEN (SELECT d.signal_id FROM v2_strategy_decisions d
-                        WHERE d.consumer=%s AND d.signal_id>=s.signal_id
-                        ORDER BY d.signal_id LIMIT 1)=s.signal_id THEN 0
-                    WHEN (s.snapshot->>'observed_at')::bigint<=%s
-                        AND (s.snapshot->>'expires_at_ms')::bigint>%s THEN 1
-                    ELSE 2 END,
-                    CASE WHEN s.snapshot->>'signal'=ANY(%s::text[]) THEN 0 ELSE 1 END,
-                    (s.snapshot->>'expires_at_ms')::bigint,s.received_at,s.signal_id
-                LIMIT %s ON CONFLICT DO NOTHING""",
-                (
-                    *pending_args,
-                    consumer,
-                    consumer,
-                    now,
-                    now,
-                    list(self.priority_events),
-                    # The cursor covers both bounded physical pages. Do not
-                    # truncate the union after advancing its rotating page.
-                    len(live_page) if bounded_hot_discovery else limit,
-                ),
-            )
+            if not bounded_hot_discovery:
+                self._insert_discovered(
+                    conn,
+                    pending=pending,
+                    pending_args=pending_args,
+                    now=now,
+                    limit=limit,
+                )
             if paged:
                 history_phase("COMMIT")
         history_metrics = None
@@ -1016,6 +1034,10 @@ class StrategyScheduler:
         )
         claim_page = None
         claim_page_reads = 0
+        hot_discovery_rounds = int(bounded_hot_discovery)
+        last_hot_discovery = self.monotonic() if bounded_hot_discovery else None
+        if bounded_hot_discovery:
+            diagnostics["hot_discovery_rounds"] = hot_discovery_rounds
         # Reuse physical identities within a batch; each claim still reads and
         # locks the canonical task anew. At most four windows may be inspected,
         # even when every row is leased, already complete or belongs elsewhere.
@@ -1028,15 +1050,80 @@ class StrategyScheduler:
             if deadline is not None and self.monotonic() >= deadline:
                 diagnostics["stop_reason"] = "BUDGET_EXHAUSTED"
                 break
+            refresh_hot = (
+                bounded_hot_discovery
+                and claim_page is not None
+                and hot_discovery_rounds < 4
+                and claim_page_reads < 4
+                and self.monotonic() - last_hot_discovery >= 5
+            )
             diagnostics["stage"] = "CLAIM"
             token = str(uuid4())
             claimed_at = time.perf_counter()
+            rediscovery_ms = 0.0
             # Claim just before execution, not an entire batch whose leases can
             # expire while preceding callbacks are running.
             with (
                 self._claim_attempt(diagnostics, bounded_claims),
                 self._connect() as conn,
             ):
+                if refresh_hot:
+                    # Recheck after connection/guard acquisition. Discovery and
+                    # its checkpoint always share the same transaction.
+                    if drain_requested(stop_requested):
+                        diagnostics["stop_reason"] = "STOP_REQUESTED"
+                        break
+                    if deadline is not None and self.monotonic() >= deadline:
+                        diagnostics["stop_reason"] = "BUDGET_EXHAUSTED"
+                        break
+                    rediscovery_at = time.perf_counter()
+                    # Attempts, including rolled-back failures, spend the fixed
+                    # per-batch discovery/window budget. Never retry in a loop.
+                    hot_discovery_rounds += 1
+                    diagnostics["hot_discovery_rounds"] = hot_discovery_rounds
+                    last_hot_discovery = self.monotonic()
+                    try:
+                        # A savepoint keeps the prior usable claim window alive
+                        # if auxiliary refresh fails. Both cursors and inserted
+                        # tasks roll back; no partial discovery is certified.
+                        with conn.transaction():
+                            conn.execute("SET LOCAL jit=off")
+                            scanned = self._discover_hot(
+                                conn, now=worker.runtime._now()
+                            )
+                            claim_page_reads += 1
+                            refreshed_page = bounded_claim_page(
+                                conn,
+                                consumer=consumer,
+                                source=worker.source,
+                                environment=worker.scope.environment,
+                                now=worker.runtime._now(),
+                                mode=mode,
+                                advance_live=False,
+                            )
+                        diagnostics["hot_discovery_scanned"] += scanned
+                        claim_page = refreshed_page
+                    except Exception as exc:  # noqa: BLE001 - old window remains authoritative
+                        diagnostics["failures"].append(
+                            {
+                                "stage": "HOT_DISCOVERY",
+                                "error_code": diagnostic_code(exc),
+                                "outcome": "RETAINED_PRIOR_WINDOW",
+                            }
+                        )
+                    finally:
+                        rediscovery_ms = (time.perf_counter() - rediscovery_at) * 1000
+                        metrics["discovery_ms"] += rediscovery_ms
+                        metrics.update(
+                            hot_discovery_rounds=hot_discovery_rounds,
+                            hot_discovery_scanned=diagnostics["hot_discovery_scanned"],
+                        )
+                    if drain_requested(stop_requested):
+                        diagnostics["stop_reason"] = "STOP_REQUESTED"
+                        break
+                    if deadline is not None and self.monotonic() >= deadline:
+                        diagnostics["stop_reason"] = "BUDGET_EXHAUSTED"
+                        break
                 if bounded_claims and claim_page is None:
                     claim_page = bounded_claim_page(
                         conn,
@@ -1200,7 +1287,9 @@ class StrategyScheduler:
                                 cursor=cursor,
                             )
                             claim_page["live_checkpoint"] = cursor
-            metrics["claim_ms"] += (time.perf_counter() - claimed_at) * 1000
+            metrics["claim_ms"] += (
+                time.perf_counter() - claimed_at
+            ) * 1000 - rediscovery_ms
             if row is None:
                 if bounded_claims and claim_page_reads < 4:
                     claim_page = None

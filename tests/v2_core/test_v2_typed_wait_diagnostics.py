@@ -220,6 +220,45 @@ def test_batch_summary_distinguishes_no_setup_data_and_failures(capsys):
     ]
 
 
+@pytest.mark.parametrize(
+    "rounds,scanned,expected",
+    [
+        (4, 800, {"hot_discovery_rounds": 4, "hot_discovery_scanned": 800}),
+        (99, 9999, {}),
+    ],
+)
+def test_hot_discovery_failure_remains_visible_without_driver_details(
+    capsys, rounds, scanned, expected
+):
+    runtime._batch_diagnostic(
+        {
+            "status": "BLOCKED",
+            "signals": {"private-id": "DEFERRED"},
+            "metrics": {
+                "hot_discovery_rounds": rounds,
+                "hot_discovery_scanned": scanned,
+                "private_metric": 1,
+            },
+            "diagnostics": {
+                "failures": [
+                    {
+                        "stage": "HOT_DISCOVERY",
+                        "error_code": "private-driver-message",
+                        "sql": "private-query",
+                    }
+                ]
+            },
+        },
+        "s3",
+    )
+    output = capsys.readouterr().out
+    assert "private" not in output
+    assert json.loads(output)["failure_counts"] == [
+        {"stage": "HOT_DISCOVERY", "reason": "ENTRY_UNAVAILABLE", "count": 1}
+    ]
+    assert json.loads(output)["metrics"] == expected
+
+
 def test_batch_summary_bounds_and_sanitizes_unknown_payload(capsys):
     runtime._batch_diagnostic(
         {
