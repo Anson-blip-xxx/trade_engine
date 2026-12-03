@@ -199,6 +199,7 @@ class StrategyScheduler:
         monotonic=time.monotonic,
         context_failure_attempts=2,
         typed_candidate_diagnostics=False,
+        market_retry_every=0,
     ):
         context_required = (
             (lambda _: True) if context_required is None else context_required
@@ -237,6 +238,11 @@ class StrategyScheduler:
             # its presence could change legacy selection/recovery behavior.
             raise ValueError("TYPED_DIAGNOSTICS_UNFILTERED_TYPED_WORKER_REQUIRED")
         self.typed_candidate_diagnostics = typed_candidate_diagnostics
+        if type(market_retry_every) is not int or (
+            market_retry_every != 0 and not 3 <= market_retry_every <= 20
+        ):
+            raise ValueError("BOUNDED_MARKET_RETRY_SHARE_REQUIRED")
+        self.market_retry_every = market_retry_every
         if (
             type(context_failure_attempts) is not int
             or not 2 <= context_failure_attempts <= 20
@@ -1194,6 +1200,30 @@ class StrategyScheduler:
                             "CASE WHEN t.signal_id=ANY(%s::uuid[]) THEN 0 ELSE 1 END,"
                         )
                         lane_args = (claim_page["live_ids"],)
+                    # A bounded explicit share lets freshly requested market
+                    # data be rechecked while never-attempted work is present.
+                    # History turns retain precedence; canonical due/lease and
+                    # freshness checks remain unchanged. No retry is created.
+                    market_retry_turn = (
+                        hot_only
+                        and self.market_retry_every > 0
+                        and not history_turn
+                        and len(results) % self.market_retry_every == 2
+                    )
+                    if market_retry_turn:
+                        lane_order += (
+                            "CASE WHEN t.signal_id=ANY(%s::uuid[]) "
+                            "AND t.attempts>0 AND t.error_code=ANY(%s::text[]) "
+                            "AND (s.snapshot->>'observed_at')::bigint<=%s "
+                            "AND (s.snapshot->>'expires_at_ms')::bigint>%s "
+                            "THEN 0 ELSE 1 END,"
+                        )
+                        lane_args += (
+                            claim_page["live_ids"],
+                            ["CANDLE_ARCHIVE_STALE", "CANDLE_HISTORY_INCOMPLETE"],
+                            worker.runtime._now(),
+                            worker.runtime._now(),
+                        )
                     lane_order += (
                         "CASE WHEN t.signal_id=ANY(%s::uuid[]) AND t.attempts=0 "
                         "THEN 0 ELSE 1 END,"

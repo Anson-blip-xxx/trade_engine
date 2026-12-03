@@ -30,6 +30,7 @@ from v2_core.strategy_plan_admission import (
     require_plan_admission,
 )
 from v2_core.strategy_plan_store import read_trade_plan
+from v2_core.strategy_receipts import _LOOKUP as _RECEIPT_LOOKUP
 from v2_core.strategy_registry import DeploymentBinding, StrategySpec
 from v2_core.strategy_signal_admission import (
     _DECISION_NAMESPACE as DUPLICATE_NAMESPACE,
@@ -38,7 +39,6 @@ from v2_core.strategy_signal_admission import (
     DUPLICATE_REASON,
     RESOLUTION_SCHEMA,
     _ignored_proof,
-    _outcome,
 )
 
 CANDIDATE_SCHEMA = "strategy-entry-candidate-v1"
@@ -46,6 +46,65 @@ TERMINAL_SCHEMA = "strategy-entry-terminal-v1"
 EXPIRED_REASON = "STRATEGY_CANDIDATE_EXPIRED"
 _TERMINAL_NAMESPACE = UUID("a4887e91-274f-4be8-86e9-4a2cf608bd01")
 _CLOCK_SQL = "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
+
+# Each lookup materializes at most one ordered successor before evidence joins.
+# Exact signal membership is checked in Python; pushing equality into these
+# probes would allow the planner to use an unbounded reporting-time index again.
+# The signal SHARE lock is acquired by a PREVIOUS statement: one statement for
+# both lock and probes would retain a pre-wait READ COMMITTED snapshot and miss
+# a candidate/receipt committed by the writer whose signal lock we waited on.
+_READ_STATE_SQL = (
+    """WITH decision_probe AS MATERIALIZED (
+        SELECT d.signal_id,d.decision_id,d.evidence_ref,d.action,d.side,d.quantity
+        FROM v2_strategy_decisions d WHERE d.consumer=%s AND d.signal_id>=%s::uuid
+        ORDER BY d.signal_id LIMIT 1),
+    receipt_probe AS MATERIALIZED ("""
+    + _RECEIPT_LOOKUP
+    + """),
+    intent_probe AS MATERIALIZED (
+        SELECT i.signal_id,i.intent_id FROM v2_trade_intents i
+        WHERE (i.exchange,i.account_id,i.environment,i.product,i.producer)=(%s,%s,%s,%s,%s)
+          AND i.signal_id>=%s::uuid ORDER BY i.signal_id LIMIT 1),
+    candidate_probe AS MATERIALIZED (
+        SELECT c.signal_id,c.evidence_ref FROM v2_strategy_entry_candidates c
+        WHERE c.consumer=%s AND c.signal_id>=%s::uuid
+        ORDER BY c.signal_id LIMIT 1)
+    SELECT
+        (SELECT jsonb_build_array(d.signal_id::text,d.decision_id::text,d.evidence_ref,
+            d.action,d.side,d.quantity::text,e.strategy_version,e.config_digest,e.config,e.snapshot)
+         FROM decision_probe d JOIN v2_decision_evidence e ON e.evidence_ref=d.evidence_ref),
+        (SELECT jsonb_build_array(r.receipt_signal_id,r.outcome,r.intent_id,r.reason)
+         FROM receipt_probe r),
+        (SELECT jsonb_build_array(i.signal_id::text,i.intent_id::text) FROM intent_probe i),
+        (SELECT jsonb_build_array(c.signal_id::text,c.evidence_ref,e.strategy_version,
+            e.config_digest,e.config,e.snapshot)
+         FROM candidate_probe c JOIN v2_decision_evidence e
+         ON (e.evidence_ref,e.signal_id)=(c.evidence_ref,c.signal_id))"""
+)
+
+
+def _read_state_rows(conn, scope, signal_id):
+    """Fresh bounded probes, never a cached absent result or execution permit."""
+    row = conn.execute(
+        _READ_STATE_SQL,
+        (
+            scope.consumer,
+            signal_id,
+            scope.consumer,
+            signal_id,
+            *asdict(scope).values(),
+            signal_id,
+            scope.consumer,
+            signal_id,
+        ),
+    ).fetchone()
+    # Each source table has a scoped unique signal identity. Its next UUID is
+    # NOT this signal, even when it carries otherwise valid immutable evidence.
+    decision, receipt, intent, candidate = (
+        tuple(probe[1:]) if probe is not None and probe[0] == signal_id else None
+        for probe in row
+    )
+    return decision, receipt, [] if intent is None else [intent], candidate
 
 
 def _conflict():
@@ -200,6 +259,13 @@ class StrategyEntryStore:
             "WHERE c.consumer=%s AND c.signal_id=%s",
             (scope.consumer, signal_id),
         ).fetchone()
+        return self._candidate_from_row(
+            row, scope=scope, source=source, signal_id=signal_id, signal=signal, now=now
+        )
+
+    def _candidate_from_row(self, row, *, scope, source, signal_id, signal, now):
+        # Same proof verification for both a direct recovery lookup and the
+        # fresh composite read. Neither path accepts a caller-supplied candidate.
         if row is None:
             return None
         try:
@@ -434,8 +500,9 @@ class StrategyEntryStore:
         signal_id = self._identity(scope, source, signal_id)
         signal = self._signal(conn, scope=scope, source=source, signal_id=signal_id)
         now = conn.execute(_CLOCK_SQL).fetchone()[0]
-        decision, receipt = _outcome(conn, scope.consumer, signal_id)
-        intents = self._scoped_intents(conn, scope, signal_id)
+        decision, receipt, intents, candidate_row = _read_state_rows(
+            conn, scope, signal_id
+        )
         candidate = verified = None
         if receipt is not None:
             verify = (
@@ -458,8 +525,8 @@ class StrategyEntryStore:
         else:
             if decision is not None or intents:
                 _conflict()
-            candidate = self._candidate(
-                conn,
+            candidate = self._candidate_from_row(
+                candidate_row,
                 scope=scope,
                 source=source,
                 signal_id=signal_id,

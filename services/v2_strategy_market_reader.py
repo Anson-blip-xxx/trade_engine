@@ -21,18 +21,21 @@ The result records observation time, not proof of historical availability.
 
 import json
 from dataclasses import dataclass
-from decimal import ROUND_HALF_EVEN, Context, localcontext
+from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 
 from v2_core.evidence import digest
 from v2_core.ingress import milliseconds
 from v2_core.ingress import symbol as validate_symbol
-from v2_core.quant_indicators import MINUTE, Bar, decimal
+from v2_core.quant_indicators import MINUTE, decimal
 
 _MAX_MINUTES = 1440
 _MAX_RAW_ROWS = 10000
 _MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
 _MAX_ROW_BYTES = 16384
 _BAR_FIELDS = frozenset({"t", "o", "h", "l", "c", "v", "tbv"})
+_NUMERIC_FIELDS = _BAR_FIELDS - {"t"}
+_VALIDATION_DECIMAL_CACHE_LIMIT = 4096
+_MIN_PRICE = Decimal("1e-18")
 
 
 def _bounded_int(value, low, high):
@@ -64,6 +67,19 @@ def _encode_bars(bars):
 def _validate_bars(bars, closed_at_ms):
     if type(bars) is not list or not 1 <= len(bars) <= _MAX_MINUTES:
         raise ValueError("CANDLE_HISTORY_INCOMPLETE")
+    # One validation only, keyed by the exact original string. Never retain
+    # market facts across reads or skip per-row relationships/time checks. Once
+    # full, uncached values still take the complete original decimal validator.
+    parsed = {}
+
+    def number(value):
+        result = parsed.get(value)
+        if result is None:
+            result = decimal(value)
+            if len(parsed) < _VALIDATION_DECIMAL_CACHE_LIMIT:
+                parsed[value] = result
+        return result
+
     with localcontext(Context(prec=60, rounding=ROUND_HALF_EVEN)):
         for index, row in enumerate(bars):
             if (
@@ -71,17 +87,38 @@ def _validate_bars(bars, closed_at_ms):
                 or set(row) != _BAR_FIELDS
                 or type(row["t"]) is not int
                 or row["t"] != closed_at_ms - (len(bars) - index) * MINUTE
-                or row["t"] < 0
-                or any(type(row[key]) is not str for key in _BAR_FIELDS - {"t"})
+                or not 0 <= row["t"] <= 2**53 - 1
+                or any(type(row[key]) is not str for key in _NUMERIC_FIELDS)
             ):
                 raise ValueError("CANDLE_ARCHIVE_BAR_INVALID")
             try:
-                bar = Bar(**{key: row[key] for key in ("t", "o", "h", "l", "c", "v")})
-                taker = decimal(row["tbv"])
-                if not 0 <= taker <= bar.v:
+                opened, high, low, close, volume = (
+                    number(row[key]) for key in ("o", "h", "l", "c", "v")
+                )
+                # Exactly the quant_indicators.Bar price/volume contract; the
+                # temporary Bar object added no evidence and was discarded.
+                if (
+                    not (_MIN_PRICE <= low <= opened <= high and low <= close <= high)
+                    or volume < 0
+                ):
+                    raise ValueError("CANDLE_ARCHIVE_BAR_INVALID")
+                taker = number(row["tbv"])
+                if not 0 <= taker <= volume:
                     raise ValueError("CANDLE_ARCHIVE_BAR_INVALID")
             except (ArithmeticError, ValueError):
                 raise ValueError("CANDLE_ARCHIVE_BAR_INVALID") from None
+
+
+def _validate_scope(symbol, environment, closed_at_ms, available_at_ms):
+    validate_symbol(symbol)
+    milliseconds(closed_at_ms)
+    milliseconds(available_at_ms)
+    if (
+        environment != "SANDBOX"
+        or closed_at_ms % MINUTE
+        or closed_at_ms > available_at_ms
+    ):
+        raise ValueError("CANDLE_ARCHIVE_SCOPE")
 
 
 @dataclass(frozen=True)
@@ -95,15 +132,9 @@ class ClosedMarketBars:
     bars_json: str
 
     def __post_init__(self):
-        validate_symbol(self.symbol)
-        milliseconds(self.closed_at_ms)
-        milliseconds(self.available_at_ms)
-        if (
-            self.environment != "SANDBOX"
-            or self.closed_at_ms % MINUTE
-            or self.closed_at_ms > self.available_at_ms
-        ):
-            raise ValueError("CANDLE_ARCHIVE_SCOPE")
+        _validate_scope(
+            self.symbol, self.environment, self.closed_at_ms, self.available_at_ms
+        )
         if (
             type(self.bars_json) is not str
             or len(self.bars_json.encode()) > _MAX_PAYLOAD_BYTES
@@ -117,6 +148,34 @@ class ClosedMarketBars:
     def bars(self):
         """A fresh oldest-first list; consumers cannot mutate frozen evidence."""
         return json.loads(self.bars_json)
+
+
+def _closed_market_bars_from_rows(
+    *, symbol, environment, closed_at_ms, available_at_ms, bars
+):
+    """Validate parsed archive rows once, then detach immutable JSON evidence.
+
+    This is not a trusted/unchecked constructor. Raw archive size, digest and
+    duplicate-key checks remain in the reader; scope, every bar and the final
+    payload bound are still checked here. The public string constructor keeps
+    its own strict parsing for independent callers. No input list/dict survives
+    in the returned value, and no authority or cache is attached to it.
+    """
+    _validate_scope(symbol, environment, closed_at_ms, available_at_ms)
+    encoded = _encode_bars(bars)
+    if len(encoded.encode()) > _MAX_PAYLOAD_BYTES:
+        raise ValueError("CANDLE_ARCHIVE_PAYLOAD_BOUND")
+    _validate_bars(bars, closed_at_ms)
+    result = object.__new__(ClosedMarketBars)
+    for name, value in (
+        ("symbol", symbol),
+        ("environment", environment),
+        ("closed_at_ms", closed_at_ms),
+        ("available_at_ms", available_at_ms),
+        ("bars_json", encoded),
+    ):
+        object.__setattr__(result, name, value)
+    return result
 
 
 class ClosedMarketReader:
@@ -361,10 +420,10 @@ class ClosedMarketReader:
         if len(found) != minutes:
             raise ValueError("CANDLE_HISTORY_INCOMPLETE")
         bars = [found[opened][1] for opened in sorted(found)]
-        return ClosedMarketBars(
+        return _closed_market_bars_from_rows(
             symbol=symbol,
             environment="SANDBOX",
             closed_at_ms=closed_at_ms,
             available_at_ms=available,
-            bars_json=_encode_bars(bars),
+            bars=bars,
         )

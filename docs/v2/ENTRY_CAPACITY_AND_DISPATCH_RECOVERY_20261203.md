@@ -269,3 +269,79 @@ scanned是成功发现页的身份数之和，不是全部SQL实际扫描行数�
 日志整组隔离PG回归：**948 passed / 350.26秒**
 （`/tmp/v2-data-qa.gd1Vzl`），临时数据库自动回收。这是所列相关模块回归，
 不是整个仓库全部测试，也不替代部署后真实信号时效和成交验证。
+
+## 批内刷新发布与现场验收
+
+代码 `b9ef664` 已推送V2，发布包为
+`/opt/trade-engine-v2/releases/hot-refresh-b9ef664-20261203`。
+策略同配置generation15→16 DRAINING；核验未决OPEN为空及两笔原仓原生止损。
+旧PID退出MainPID=0、cgroup消失后原子切换并启动新PID2907479，NRestarts=0。
+启动时route短暂STOPPED，首次激活脚本安全断言退出、无写入；待控制器正常
+恢复DRAINING且捕获management CURRENT后发布generation17 ACTIVE，再通过
+账户管理接口请求同账户同binding的epoch43。约09:22实际route43 ACTIVE、
+blockers=[]；未修改配置digest，未绕过双重coverage或进程退出校验。
+
+交接期间管理心跳曾一次438ms BLOCKED（protection/exits未CLEAR），并有
+相邻已完成周期CLEAR；保留该事实，不把瞬态错误隐藏成全程无异常。后续
+验证采用新epoch的心跳及固定cohort，而不是旧代际的成功记录。
+
+恢复后签名只读核验QNTUSDT -0.8、RESOLVUSDT -3367，普通挂单为空，原生
+BUY STOP_MARKET止损分别144.3/0.01434，NEW、closePosition和reduceOnly均true。
+精确账户未决OPEN仍为空。看板HTTP200、0.408秒；行情/数据库未重启。
+
+09:24:12.454、25.710、39.564三次新epoch43已完成管理心跳均CLEAR，
+recovery/protection/exits全CLEAR；没有用进程存活替代管理验收。
+此时还没有新自然INTENT/成交：最新有界回执页完整覆盖09:22后143条，
+105 EXPIRED、38 IGNORED；等待态NO_SETUP不会产生终态回执，因此不能据
+这些回执把全部过期都算成未尝试。须结合固定UUID的过期前任务观测。
+
+## 现场未通过后的吞吐与重试修复
+
+epoch43批内刷新已工作，但09:26:09–09:28:09新到、首次观测入库年龄≤5秒的
+425条S3非END信号，仅217条确认在有效期内尝试，184条到期仍attempts=0，
+24条第一次看到attempt发生在到期后、具体时点未知，不能算及时。剩余TTL
+大于60秒的188条也只有101条及时、74条未尝试、13条未知。最终仅5条无task，
+说明不能继续把“发现了任务”等同于完成消费。同期原始输入493条/120秒，
+非END427条；S3有效处理约173条/分钟，低于原始输入246.5条/分钟。
+
+新证据将瓶颈定位到逐条重复开连接/状态读取及1440根K线转换校验。另有
+quant行情需求已在2.19–2.67秒补齐，但多条原任务40秒以上一直attempts=1；
+首次尝试优先挤占数据错误重试，不能把market worker完成当作原任务恢复。
+
+本轮只改处理成本与调度，不改策略、风控、信号TTL或保护单规则：
+
+- EntryStore状态读取6条数据查询合为3条，保留独立SHARE锁及数据库时钟。
+  状态证据四路各LIMIT 1主键后继探针，仍逐项核对完整UUID及证据，不缓存
+  缺失、账户授权、候选或持仓。并发等待锁后再读状态，不能提前取旧快照。
+- 市场读取保留原始行/hash/重复键/冲突/大小/数值/OHLCV校验；单次验证内
+  有界数值解析缓存≤4096项，内部构造避免重复整包JSON往返。三个真实冻结
+  frame新旧输出字节相同，CPU中位64→33、87→44、57→28ms。不是行情缓存。
+- 有限typed job显式持有最多4条PG连接。每次借用仍是新事务，独立嵌套
+  session锁连接；成功commit后DISCARD ALL，异常连接丢弃、不盲重试。
+  禁止跨fork/永久prepared状态，退出无论成功失败关闭全部连接。普通数据库
+  factory及其他服务不启用；池不缓存查询结果、租约或权限。
+- quant专用market_retry_every默认5（可配置0或3–20），在有界live窗口为
+  已到期可重试的CANDLE_ARCHIVE_STALE/HISTORY_INCOMPLETE分配约1/5机会；
+  已过信号有效期不得进入此live份额。原1/5历史恢复份额优先保留，所有
+  canonical due/lease/stop/deadline/去重/派单CAS保持。其他来源默认0。
+
+这是进一步修复候选，必须经过隔离PG与新epoch现场cohort，不据微基准宣告恢复。
+
+新增功能专项隔离PG **381 passed / 19.02秒**（`/tmp/v2-data-qa.hw7tl6`）。
+首轮有一个测试fixture只写lease_until、未写lease_token，违反数据库完整性
+约束；补全真实租约fixture后二次全组通过，没有修改生产约束或放宽断言。
+涵盖60k旧receipt/坏统计计划、锁等待后的新鲜读取、连接异常丢弃、PG会话
+复位、市场重试份额、有效期/历史份额和runtime资源关闭。临时PG已回收。
+运行venv psycopg3.3.6、QA为3.1.17；两版prepared均固定禁用。运行venv对
+实际数据库的纯只读30次SELECT 1事务，中位普通连接4.64ms、job复用0.85ms；
+这仅测事务固定开销，不是端到端吞吐结论。
+
+合并后的30个相关测试文件隔离PG回归 **1227 passed / 406.10秒**
+（`/tmp/v2-data-qa.knSZMA`），覆盖发现/领取/重试/回执/准入/派单/市场读取/
+资源关闭/session锁释放/仓位管理。临时PG已回收，仍不称为全仓库全量测试。
+
+另5个真实PG连接复用集成场景全部通过 / 5.29秒
+（`/tmp/v2-data-qa.hPrC1B`）：真实OPEN/IGNORED及重放、nested BUSY不得解锁
+外层owner、未冻结producer→market/account→store→INTENT→PREPARED，以及
+连接复用后DRAINING仍拒绝。观测并发lease峰值≤4，业务事务不跨外部读。
+没有向币安发送测试交易；临时PG已回收。

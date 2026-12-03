@@ -433,6 +433,36 @@ def test_enabled_job_order_and_cleanup_are_explicit(job_case):
     )
 
 
+@pytest.mark.parametrize("ending", ["completed", "disabled", "failed"])
+def test_finite_job_owns_optional_connection_context(job_case, monkeypatch, ending):
+    value = job_case
+
+    def factory():
+        pytest.fail("finite job must use its owned connection factory")
+
+    @contextmanager
+    def context():
+        value.db.events.append("JOB_CONNECTIONS_OPEN")
+        try:
+            yield value.db.connect
+        finally:
+            value.db.events.append("JOB_CONNECTIONS_CLOSE")
+
+    factory.job_context = context
+    monkeypatch.setattr(managed, "database", lambda: factory)
+    if ending == "failed":
+        value.guard.preflight_failure = RuntimeError("QA_FENCE_FAILED")
+        with pytest.raises(RuntimeError, match="QA_FENCE_FAILED"):
+            module.typed_runtime_job(value.stop, value.config, "s3")
+    else:
+        value.config = replace(value.config, entries_enabled=ending != "disabled")
+        assert module.typed_runtime_job(value.stop, value.config, "s3") == "COMPLETED"
+    assert value.db.events[0] == "JOB_CONNECTIONS_OPEN"
+    assert value.db.events[-1] == "JOB_CONNECTIONS_CLOSE"
+    if ending == "completed":
+        assert value.db.events[-2] == "CLIENT_CLOSE"
+
+
 @pytest.mark.parametrize("source", ["quant", "s3", "tv_bridge"])
 @pytest.mark.parametrize("valid", [True, False])
 def test_actual_release_preflight_precedes_keys_and_market(

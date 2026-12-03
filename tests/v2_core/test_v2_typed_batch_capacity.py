@@ -83,3 +83,16 @@ def test_process_budget_retains_time_for_maintenance_and_dispatch(monkeypatch):
 def test_entry_job_hard_count_bound(limit):
     with pytest.raises(ValueError, match="STRATEGY_ENTRY_JOB_BOUNDS_REQUIRED"):
         replace(configuration().entry, limit=limit)
+
+
+@pytest.mark.parametrize("cadence", [0, 3, 5, 20])
+def test_quant_market_retry_share_is_explicit_and_bounded(monkeypatch, cadence):
+    result = ports(monkeypatch, {"V2_TYPED_QUANT_RETRY_EVERY": str(cadence)})
+    assert result.job_args[0].quant_retry_every == cadence
+    assert result.job_args[0].entries_enabled is False
+
+
+@pytest.mark.parametrize("cadence", ["1", "2", "21", "-1", "５", True, 5])
+def test_invalid_quant_market_retry_share(monkeypatch, cadence):
+    with pytest.raises(ValueError):
+        ports(monkeypatch, {"V2_TYPED_QUANT_RETRY_EVERY": cadence})

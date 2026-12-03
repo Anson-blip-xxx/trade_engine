@@ -201,6 +201,7 @@ def run_entry_work(
     store_factory=StrategyEntryStore,
     deployment_window=False,
     stop_on_prepared=False,
+    market_retry_every=0,
 ):
     """Paged cold discovery then hot consumption; no global historical sweep.
 
@@ -308,6 +309,7 @@ def run_entry_work(
             context_provider=no_context,
             context_required=lambda _: False,
             typed_candidate_diagnostics=candidate_producer is not None,
+            market_retry_every=market_retry_every,
         )
         if deployment_window:
             # Explicit typed-only bounded claim windows; legacy schedulers keep

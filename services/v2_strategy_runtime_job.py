@@ -46,6 +46,7 @@ class StrategyJobConfig:
     selected_leverage: int = 2
     scan_limit: int = 100
     source_batches: tuple = ()
+    quant_retry_every: int = 5
 
     def __post_init__(self):
         if (
@@ -56,6 +57,8 @@ class StrategyJobConfig:
             or self.selected_leverage not in {2, 3, 5}
             or type(self.scan_limit) is not int
             or not 1 <= self.scan_limit <= 100
+            or type(self.quant_retry_every) is not int
+            or (self.quant_retry_every != 0 and not 3 <= self.quant_retry_every <= 20)
         ):
             raise ValueError("TYPED_STRATEGY_JOB_CONFIG_REQUIRED")
         if type(self.source_batches) is not tuple:
@@ -155,7 +158,11 @@ def typed_entry_ports_for(tenant, target, values):
         budget_ms=batch_budget,
     )
     config = StrategyJobConfig(
-        entry, mode == "true", int(leverage), source_batches=source_batches
+        entry,
+        mode == "true",
+        int(leverage),
+        source_batches=source_batches,
+        quant_retry_every=bounded_setting("V2_TYPED_QUANT_RETRY_EVERY", 5, 0, 20),
     )
     return EntryPorts(
         binding, typed_runtime_job, (config,), ("quant", "tv_bridge", "s3")
@@ -749,7 +756,18 @@ def _run_typed_runtime_job(stop, config, source, metrics):
         raise ValueError("TYPED_STRATEGY_JOB_REQUIRED")
     if stop.is_set():
         return "STOPPED"
-    from services.v2_managed_testnet import database, private_for
+    from services.v2_managed_testnet import database
+
+    factory = database()
+    context = getattr(factory, "job_context", None)
+    with context() if callable(context) else nullcontext(factory) as raw_connect:
+        return _run_connected_typed_runtime_job(
+            stop, config, source, metrics, _bounded_connect(raw_connect)
+        )
+
+
+def _run_connected_typed_runtime_job(stop, config, source, metrics, connect):
+    from services.v2_managed_testnet import private_for
     from services.v2_strategy_market_reader import ClosedMarketReader
     from services.v2_strategy_signal_maintenance import (
         MaintainedEntryStore,
@@ -757,7 +775,6 @@ def _run_typed_runtime_job(stop, config, source, metrics):
         run_signal_maintenance,
     )
 
-    connect = _bounded_connect(database())
     spec, binding = config.entry, config.entry.binding
     # Source quotas only constrain consumption. Catalog scanning, maintenance,
     # dispatch and the parent process/stop fence keep their own existing bounds.
@@ -864,6 +881,7 @@ def _run_typed_runtime_job(stop, config, source, metrics):
                 deployment_window=True,
                 candidate_producer=producer,
                 stop_on_prepared=True,
+                market_retry_every=config.quant_retry_every if source == "quant" else 0,
                 maintenance=SignalMaintenance(
                     connect,
                     binding=binding,
