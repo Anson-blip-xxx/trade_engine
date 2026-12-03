@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import time
 import traceback
 from datetime import datetime
 from decimal import Decimal
@@ -18,6 +19,7 @@ from psycopg.errors import QueryCanceled
 
 from services.v2_performance_reporting import performance, signal_funnel
 from v2_core.database import connection_factory
+from v2_core.state import StateKey
 
 _ZONE = ZoneInfo("Asia/Shanghai")
 _ASSETS = Path(__file__).resolve().parent.parent / "web" / "v2_dashboard"
@@ -39,9 +41,68 @@ def _rows(cursor):
 
 
 class DashboardData:
-    def __init__(self, connect, tenant_id=None):
+    def __init__(self, connect, tenant_id=None, *, runtime_mode="UNKNOWN"):
         self.connect = connect
         self.tenant_id = tenant_id
+        # A deployment declaration, not a mode inferred from the newest row or
+        # the management heartbeat (which is shared by several runtime modes).
+        self.runtime_mode = (
+            runtime_mode if runtime_mode in ("LEGACY", "TYPED_STRATEGY") else "UNKNOWN"
+        )
+
+    def _health(self, conn, context):
+        observation = {
+            "runtime_mode": self.runtime_mode,
+            "status": "UNKNOWN",
+            "reason": "RUNTIME_MODE_UNCONFIRMED",
+            "execution_health": "UNKNOWN",
+        }
+        if self.runtime_mode == "UNKNOWN":
+            return [], observation
+        if not context or not context.get("account_id"):
+            return [], dict(observation, reason="EXECUTION_ACCOUNT_UNCONFIRMED")
+        scope = {
+            "exchange": "BINANCE",
+            "account_id": context["account_id"],
+            "environment": "SANDBOX",
+            "product": "FUTURES",
+        }
+        key = StateKey(
+            **scope,
+            namespace="trading-health-v1",
+            key="typed-latest" if self.runtime_mode == "TYPED_STRATEGY" else "latest",
+        )
+        observation["source_key"] = key.key
+        # Exact current checkpoint PK, no history scan or newest-row election.
+        rows = _rows(
+            conn.execute(
+                "SELECT account_id,payload FROM v2_business_health_dashboard "
+                "WHERE state_id=%s AND account_id=%s AND health_key=%s",
+                (key.identity, scope["account_id"], key.key),
+            )
+        )
+        if len(rows) != 1:
+            return [], dict(observation, reason="HEALTH_EVIDENCE_MISSING")
+        payload = rows[0]["payload"]
+        if type(payload) is not dict or payload.get("account_scope") != scope:
+            return [], dict(observation, reason="HEALTH_SCOPE_INVALID")
+        expected_mode = payload.get("runtime_mode", "LEGACY")
+        if expected_mode != self.runtime_mode:
+            return [], dict(observation, reason="HEALTH_MODE_INVALID")
+        stamp = payload.get("observed_at_ms")
+        now = time.time_ns() // 1000000
+        if type(stamp) is not int or not -5000 <= now - stamp <= 60000:
+            return [], dict(observation, reason="HEALTH_EVIDENCE_STALE")
+        if self.runtime_mode == "TYPED_STRATEGY":
+            # typed-latest currently has account scope, not a route-generation
+            # binding or typed queue coverage. Show its bounded business facts,
+            # never certify the current execution lane as healthy from them.
+            return rows, dict(
+                observation,
+                status="PARTIAL",
+                reason="TYPED_ROUTE_AND_QUEUE_NOT_VERIFIED",
+            )
+        return rows, dict(observation, status="CURRENT", reason="CURRENT_OBSERVATION")
 
     def context(self, conn):
         if self.tenant_id is None:
@@ -115,16 +176,7 @@ class DashboardData:
                 if include_funnel
                 else {"signal_funnel": [], "signal_funnel_status": "DEFERRED"}
             )
-            health = _rows(
-                conn.execute(
-                    """
-                SELECT account_id,payload FROM v2_business_health_dashboard
-                WHERE (%s::text IS NULL OR account_id=%s)
-                ORDER BY account_id LIMIT 20
-            """,
-                    (account, account),
-                )
-            )
+            health, health_observation = self._health(conn, context)
             trades = _rows(
                 conn.execute(
                     """
@@ -224,6 +276,7 @@ class DashboardData:
             "signals": signals,
             "settlements": settlements,
             "health": health,
+            "health_observation": health_observation,
         }
 
     @staticmethod
@@ -434,7 +487,11 @@ def main():
         schema="trade_v2",
         read_only=True,
     )
-    Handler.data = DashboardData(connect, os.environ["V2_DASHBOARD_TENANT"])
+    Handler.data = DashboardData(
+        connect,
+        os.environ["V2_DASHBOARD_TENANT"],
+        runtime_mode=os.environ.get("V2_CONTROLLER_WORKER_MODE", "UNKNOWN"),
+    )
     with _Server(("127.0.0.1", 19527), Handler) as server:
         server.serve_forever(poll_interval=0.25)
 

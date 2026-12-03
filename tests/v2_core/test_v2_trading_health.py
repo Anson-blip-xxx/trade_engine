@@ -152,17 +152,20 @@ def test_missing_risk_evidence_or_wrong_exception_remains_a_failure(database, ex
 
 
 def test_health_detects_flat_unsettled_episode_and_dashboard_exposes_details(
-    database, closed
+    database, closed, monkeypatch
 ):
     from services.v2_dashboard import DashboardData
 
-    health = TradingHealth(database, account_id="test-account", clock_ms=lambda: 200000)
+    now = time.time_ns() // 1000000
+    health = TradingHealth(database, account_id="test-account", clock_ms=lambda: now)
     assert "SETTLEMENT_OVERDUE" in health()
-    overview = DashboardData(database).overview()
+    data = DashboardData(database, runtime_mode="LEGACY")
+    monkeypatch.setattr(data, "context", lambda conn: {"account_id": "test-account"})
+    overview = data.overview()
     record = overview["health"][0]
     assert record["account_id"] == "test-account"
     assert len(record["payload"]["findings"]["SETTLEMENT_OVERDUE"]["episodes"]) == 1
-    assert record["payload"]["observed_at_ms"] == 200000
+    assert record["payload"]["observed_at_ms"] == now
 
 
 def test_business_telegram_is_utc8_and_contains_no_trace():

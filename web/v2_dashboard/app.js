@@ -99,19 +99,22 @@ function renderSignals(data) {
 }
 function renderHealth(data) {
   const health=data.health || [], stale=health.some(x=>!Number.isFinite(x.payload?.observed_at_ms) || Date.now()-x.payload.observed_at_ms>60000 || x.payload.observed_at_ms>Date.now()+5000);
+  const observation=data.health_observation, unknown=observation?.status === "UNKNOWN";
+  const partial=observation?.status === "PARTIAL" || health.some(x=>x.payload?.runtime_mode === "TYPED_STRATEGY");
   const affected=health.some(x=>(x.payload?.active || []).length || Object.keys(x.payload?.findings || {}).length);
-  $("health-status").textContent=!health.length || stale ? "链路检查未知 / 数据过期" : affected ? "链路检查有待处理事项" : "本次链路检查未发现超时异常";
-  $("health-status").className=!health.length || stale || affected ? "negative" : "";
+  $("health-status").textContent=!health.length || stale || unknown ? "链路检查未知 / 数据缺失或过期" : affected ? "链路检查有待处理事项" : partial ? "新策略：局部业务观测，开仓链路仍待核验" : "本次链路检查未发现超时异常";
+  $("health-status").className=!health.length || stale || unknown || partial || affected ? "negative" : "";
   const labels = {ORDER_PROGRESS_STALLED:"订单推进超时",SETTLEMENT_OVERDUE:"平仓后结算超时",SIGNAL_CONSUMPTION_LAG:"信号消费延迟",PIPELINE_ENTRY_BLOCKED:"开仓链路持续阻塞",POSITION_SAFETY_BLOCKED:"保护 / 退出环节阻塞",CAPITAL_DRAWDOWN_HALT:"累计风控硬停，禁止自动解锁"};
   $("health-list").innerHTML = (data.health || []).length ? data.health.map(({account_id,payload:h}) => {
     const stale = !Number.isFinite(h.observed_at_ms) || Date.now()-h.observed_at_ms > 60000 || h.observed_at_ms > Date.now()+5000;
     const active = h.active || [], findings = h.findings || {};
-    const title = stale ? "检查数据过期 / 状态未知" : active.length ? "需要处理："+active.map(x=>labels[x] || x).join("、") : Object.keys(findings).length ? "发现异常，正在持续性确认" : "本次检查未发现超时异常";
+    const title = stale || unknown ? "检查数据过期 / 状态未知" : active.length ? "需要处理："+active.map(x=>labels[x] || x).join("、") : Object.keys(findings).length ? "发现异常，正在持续性确认" : partial ? "已观测业务项未发现异常；不代表新策略链路正常" : "本次检查未发现超时异常";
     const rows = Object.entries(findings).map(([code,detail]) => `<details class="detail-row"><summary>${esc(labels[code] || code)}</summary><pre>${esc(JSON.stringify(detail,null,2))}</pre></details>`).join("") +
       (Object.keys(h.expected_waits || {}).length ? `<details class="detail-row"><summary>正常风控等待：冷却、容量或已有仓位</summary><pre>${esc(JSON.stringify(h.expected_waits,null,2))}</pre></details>` : "") +
       (h.capital ? `<div class="detail-row">资金风险状态：${esc(h.capital.recovery?.mode || "ACTIVE")} · 试运行次数 ${num(h.capital.recovery?.attempts || 0,0)} · 风险系数 ${esc(h.capital.factor)}</div>` : "");
-    return `<div class="detail-row"><strong class="${stale || active.length ? "negative" : ""}">${esc(title)}</strong><div>${esc(account_id)} · 检查于 ${atMs(h.observed_at_ms)} · UTC+8</div>${rows}</div>`;
-  }).join("") : '<div class="placeholder">业务监测尚未产生结果，不能据此认定交易健康。</div>';
+    const scope=partial ? '<div class="detail-row">新策略观测仅覆盖订单、残留平仓、结算和资金；当前执行代际与候选消费尚未核验，不使用旧策略健康记录补齐。</div>' : "";
+    return `<div class="detail-row"><strong class="${stale || unknown || partial || active.length ? "negative" : ""}">${esc(title)}</strong><div>${esc(account_id)} · 检查于 ${atMs(h.observed_at_ms)} · UTC+8</div>${scope}${rows}</div>`;
+  }).join("") : `<div class="placeholder">当前执行账户没有已核验的新鲜健康证据，不能据此认定交易健康。${observation?.reason ? " · "+esc(observation.reason) : ""}</div>`;
 }
 function detailItem(label,value) { return `<div class="detail-item"><label>${esc(label)}</label><span>${esc(value)}</span></div>`; }
 function detailSection(title,body) { return `<section class="detail-section"><h3>${esc(title)}</h3>${body}</section>`; }

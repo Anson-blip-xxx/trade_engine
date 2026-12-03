@@ -104,3 +104,45 @@ typed-strategy.env 的 idle=1000 覆盖新值；部署使用 zz-prefixed drop-in
 **833 passed / 265.88秒**（`/tmp/v2-data-qa.pdDNdo`），临时 PG 已回收。
 另有上述 264 项管理/保护/重启回归通过。Ruff、diff 检查通过，数据库根因修复
 和优先派单均经独立代理审查。测试不含真实下单，不能据此宣称自然成交验收。
+
+## 发布与运行验收（UTC+8）
+
+代码 `f072e73` 已推送 `feature/v2-architecture`，运行包为
+`/opt/trade-engine-v2/releases/entry-capacity-f072e73-20261203`。
+通过原 StrategyDeployments CAS 将 generation 11 ACTIVE → 12 DRAINING；
+确认无 PREPARED/SUBMITTING/UNKNOWN/ACKNOWLEDGED OPEN 单，签名只读核验
+两笔原仓位及币安原生止损仍在，然后停止旧控制器。MainPID=0、cgroup 为空
+后原子切换 release；数据库、采集、Web 未重启，交易记录未清理。
+
+新控制器 PID 2609974，真实 cwd 和 /proc 环境验证与上述容量配置一致。
+新 token 完成管理 CURRENT 后，以相同策略配置发布 generation 13 ACTIVE，
+使用账户管理身份提交相同账户、相同凭据绑定的 epoch 41 请求；没有直接
+修改实际 route，也没有跨账户接管。操作脚本先尝试了不存在/无权 SET 的角色，
+均在申请 route 前失败且事务回滚；随后使用已有 OS/数据库身份 tradev2accounts。
+
+恢复过程短暂出现 RESUME_COVERAGE_UNAVAILABLE：AccountCoverageAudit 的
+账户锁 BUSY，不是缺止损。控制器重试及旧 worker 退出确认后自然恢复；
+未跳过覆盖检查或重建请求。08:35:02 后 route epoch 41 ACTIVE、blockers=[]，
+coverage ACCOUNT_COVERAGE_CLEAR。原两笔订单/TradePlan/原生止损继续接管。
+
+第一轮运行样本：quant 17条/4.148秒，TV 当前无信号，S3 100条/20.523秒；
+其中候选结构、量能不足仍正常拒绝。部分 CANDLE_ARCHIVE_STALE 会请求行情
+刷新，不能把拒绝取消或扩展新鲜度伪装成成功。两组固定有效期 cohort 与自然
+成交验收仍在观察，不能由单批吞吐推断全部信号及时处理。
+
+两组不重叠、采样时有效且非 EVENT_END 的 S3 cohort，每 5 秒只读检查任务：
+
+- 08:35:38–08:36:35：47条，34条可确认过期前尝试（72.34%），13条未尝试。
+- 08:36:35–08:37:35：37条，36条可确认过期前尝试（97.30%），1条未尝试。
+- 合计70/84（83.33%），不是长期服务水平或全部输入覆盖率；相较发布前
+  23/100明显改善，但不能称持续100%。两组均无“仅过期后才观察到尝试”。
+
+第一组成功及遗漏在抽样时均剩余51.61秒；遗漏者并不是临近过期才进入。
+其中8条已有任务但0尝试、5条未建任务。第二组唯一遗漏剩余54.97秒、入库
+2.50秒，仍未建任务。剩余发现/排队间隙必须记录，不能用延长TTL解释掉。
+08:36再次签名只读检查原两仓及保护单均不变；管理 CURRENT 已确认。
+08:38:21 尚无新准入/成交，因此派单优化的自然成交收益尚未实证。
+
+另发现线上 `v2_business_health_dashboard` 仍只选择旧 `latest`，而 typed
+运行写入 `typed-latest`。旧看板的 SIGNAL_CONSUMPTION_LAG 不构成当前 typed
+队列阻塞证据；修复需明确当前部署模式，不按记录较新者猜测或回退旧绿灯。
