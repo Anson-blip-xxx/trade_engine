@@ -40,7 +40,7 @@ def configured_feature_version(environ=None):
 def configured_collect_workers(environ=None):
     settings = os.environ if environ is None else environ
     value = settings.get("V2_MARKET_COLLECT_WORKERS", "1")
-    if type(value) is not str or value not in {"1", "2", "3", "4"}:
+    if type(value) is not str or value not in {str(n) for n in range(1, 9)}:
         raise ValueError("MARKET_COLLECT_WORKERS_INVALID")
     return int(value)
 

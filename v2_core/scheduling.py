@@ -205,6 +205,7 @@ class StrategyScheduler:
         context_failure_attempts=2,
         typed_candidate_diagnostics=False,
         market_retry_every=0,
+        history_recovery_every=5,
     ):
         context_required = (
             (lambda _: True) if context_required is None else context_required
@@ -248,6 +249,15 @@ class StrategyScheduler:
         ):
             raise ValueError("BOUNDED_MARKET_RETRY_SHARE_REQUIRED")
         self.market_retry_every = market_retry_every
+        if (
+            type(history_recovery_every) is not int
+            or not 5 <= history_recovery_every <= 20
+        ):
+            raise ValueError("BOUNDED_HISTORY_RECOVERY_SHARE_REQUIRED")
+        # The original cadence remains the default. Typed source composition
+        # may reserve a smaller, explicit recovery share under measured fresh
+        # demand; this changes scheduling only, never leases or admission.
+        self.history_recovery_every = history_recovery_every
         if (
             type(context_failure_attempts) is not int
             or not 2 <= context_failure_attempts <= 20
@@ -1178,11 +1188,16 @@ class StrategyScheduler:
                     if bounded_claims
                     else "t.next_attempt_at,t.signal_id"
                 )
-                # At least one out of each five attempts reserves historical
-                # recovery. Small batches alternate across persisted windows.
+                # Reserve an explicit bounded historical share. Small batches
+                # still alternate across persisted windows, even when their
+                # time budget stops before the configured reservation slot.
                 history_turn = bounded_claims and (
                     (len(results) == 0 and claim_page["prefer_history"])
-                    or (limit >= 5 and len(results) % 5 == 4)
+                    or (
+                        limit >= self.history_recovery_every
+                        and len(results) % self.history_recovery_every
+                        == self.history_recovery_every - 1
+                    )
                 )
                 lane_order = ""
                 lane_args = ()

@@ -69,6 +69,45 @@ def run(fenced, selected, **overrides):
 
 
 @pytest.mark.parametrize(
+    "source,window,allowed",
+    [
+        ("s3", True, True),
+        ("s3", False, False),
+        ("quant", True, False),
+        ("tv_bridge", True, False),
+    ],
+)
+def test_expanded_count_is_only_typed_s3(fenced, source, window, allowed):
+    selected = case(fenced)
+    selected.stop.set()
+    if allowed:
+        assert (
+            run(
+                fenced,
+                selected,
+                source=source,
+                deployment_window=window,
+                limit=200,
+                history_recovery_every=10,
+            )["reason"]
+            == "STRATEGY_ENTRY_STOPPED"
+        )
+    else:
+        with pytest.raises(ValueError, match="STRATEGY_ENTRY_JOB_BOUNDS_REQUIRED"):
+            run(fenced, selected, source=source, deployment_window=window, limit=200)
+    spec = EntryJobSpec(
+        selected.binding,
+        selected.deployment.instance_id,
+        tuple(selected.registry.specs.values()),
+        tuple(selected.registry.entry_handlers),
+        tuple(selected.registry.exit_handlers),
+        tuple(selected.registry.plan_schemas),
+    )
+    with pytest.raises(ValueError, match="STRATEGY_ENTRY_JOB_BOUNDS_REQUIRED"):
+        replace(spec, limit=200)
+
+
+@pytest.mark.parametrize(
     "action,expected", [("OPEN", "PREPARED"), ("IGNORED", "IGNORED")]
 )
 def test_real_fenced_batch_and_replay(fenced, action, expected):

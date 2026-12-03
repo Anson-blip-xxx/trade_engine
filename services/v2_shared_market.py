@@ -362,7 +362,7 @@ class SharedMarketHub:
             or priority_environment not in {"LIVE", "SANDBOX"}
             or (publish_signals and priority_environment != environment)
             or type(collect_workers) is not int
-            or not 1 <= collect_workers <= 4
+            or not 1 <= collect_workers <= 8
             or (stop_requested is not None and not callable(stop_requested))
             or (
                 not publish_signals
@@ -562,6 +562,7 @@ class SharedMarketHub:
         results = []
         prepared = []
         deadline = started + policy.cycle_budget_ms
+        collection_started = self.monotonic()
         # Do not prepare the entire batch before the first GET. Cold archive
         # reads can otherwise spend every cycle on planning and never advance
         # even the first symbol. Each bounded chunk completes before the next.
@@ -634,7 +635,9 @@ class SharedMarketHub:
                 "results": results,
                 "collect_workers": self.collect_workers,
             }
+        collection_finished = self.monotonic()
         self.candles.archive.put_many({p["target"]: p["new"] for p in prepared})
+        archive_finished = self.monotonic()
         quant_spent = 0
         for item in prepared:
             if self.stop_requested():
@@ -697,6 +700,7 @@ class SharedMarketHub:
             <= self.clock() - heads.get(s, {}).get("observed", 0)
             <= policy.context_max_age_ms
         )
+        publication_finished = self.monotonic()
         report = {
             "market_environment": self.environment,
             "priority_environment": self.priority_environment,
@@ -714,6 +718,15 @@ class SharedMarketHub:
             "pending": len(universe) - fresh,
             "elapsed_ms": self.monotonic() - started,
             "collect_workers": self.collect_workers,
+            # Collection includes owner-thread validation/feature building as
+            # well as finite HTTP fanout. These are measured durations, not an
+            # estimate of network latency or proof of whole-universe freshness.
+            "phase_ms": {
+                "selection": max(0, collection_started - started),
+                "collection": max(0, collection_finished - collection_started),
+                "archive": max(0, archive_finished - collection_finished),
+                "publication": max(0, publication_finished - archive_finished),
+            },
             "results": results,
             "quant": {
                 "mode": "INVALID"

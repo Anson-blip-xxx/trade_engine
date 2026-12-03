@@ -17,6 +17,12 @@ from zoneinfo import ZoneInfo
 
 from psycopg.errors import QueryCanceled
 
+from services.v2_dashboard_signals import (
+    bounded_funnel,
+    consumers_for,
+    observe_signals,
+    registered_producers,
+)
 from services.v2_performance_reporting import performance, signal_funnel
 from v2_core.database import connection_factory
 from v2_core.state import StateKey
@@ -41,9 +47,17 @@ def _rows(cursor):
 
 
 class DashboardData:
-    def __init__(self, connect, tenant_id=None, *, runtime_mode="UNKNOWN"):
+    def __init__(
+        self,
+        connect,
+        tenant_id=None,
+        *,
+        runtime_mode="UNKNOWN",
+        typed_instance="causal-trend-v1",
+    ):
         self.connect = connect
         self.tenant_id = tenant_id
+        self.typed_instance = typed_instance
         # A deployment declaration, not a mode inferred from the newest row or
         # the management heartbeat (which is shared by several runtime modes).
         self.runtime_mode = (
@@ -128,11 +142,19 @@ class DashboardData:
             raise ValueError("NO_CONFIRMED_EXECUTION_ACCOUNT")
         return rows[0]
 
-    @staticmethod
-    def _funnel(conn, account):
+    def _producers(self, conn, account):
+        return registered_producers(
+            conn, account, self.runtime_mode, self.typed_instance
+        )
+
+    def _funnel(self, conn, account, producers=None):
         # Roll back only the optional query if it exceeds its budget.
         try:
             with conn.transaction():
+                if self.runtime_mode == "TYPED_STRATEGY":
+                    return bounded_funnel(
+                        conn, account=account, producers=producers or ()
+                    )
                 rows = signal_funnel(conn, account)
         except QueryCanceled:
             return {"signal_funnel": [], "signal_funnel_status": "TIMEOUT"}
@@ -156,7 +178,9 @@ class DashboardData:
             conn.execute("SET LOCAL jit=off")
             conn.execute("SET LOCAL statement_timeout='3s'")
             context = self.context(conn)
-            result = self._funnel(conn, context["account_id"] if context else None)
+            account = context["account_id"] if context else None
+            producers, _ = self._producers(conn, account)
+            result = self._funnel(conn, account, producers)
         return {
             "as_of": datetime.now(_ZONE).isoformat(),
             "execution_account": context,
@@ -170,9 +194,13 @@ class DashboardData:
             conn.execute("SET LOCAL statement_timeout='2s'")
             context = self.context(conn)
             account = context["account_id"] if context else None
-            reports = performance(conn, account)
+            producers, producer_status = self._producers(conn, account)
+            reports = performance(conn, account, producers=producers)
+            if self.runtime_mode == "TYPED_STRATEGY" and not producers:
+                reports["summary"] = {name: None for name in reports["summary"]}
+                reports["summary"]["data_status"] = "STRATEGY_SCOPE_UNKNOWN"
             funnel = (
-                self._funnel(conn, account)
+                self._funnel(conn, account, producers)
                 if include_funnel
                 else {"signal_funnel": [], "signal_funnel_status": "DEFERRED"}
             )
@@ -184,7 +212,7 @@ class DashboardData:
                     SELECT i.* FROM v2_trade_intents i
                     WHERE i.environment='SANDBOX' AND i.product='FUTURES'
                       AND i.exchange='BINANCE' AND (%s::text IS NULL OR i.account_id=%s)
-                      AND i.producer IN ('s6','s8')
+                      AND i.producer=ANY(%s)
                     ORDER BY i.created_at DESC,i.intent_id DESC LIMIT 100
                 )
                 SELECT i.intent_id::text AS id,i.created_at,i.producer,i.status,
@@ -221,7 +249,7 @@ class DashboardData:
                 LEFT JOIN v2_directional_outcomes o ON o.episode_id=i.intent_id
                 ORDER BY i.created_at DESC,i.intent_id DESC
             """,
-                    (account, account),
+                    (account, account, list(producers)),
                 )
             )
             signals = _rows(
@@ -241,13 +269,32 @@ class DashboardData:
                    AND (%s::text IS NULL OR r.consumer=ANY(%s))) AS decisions,
                   snapshot->>'symbol' AS symbol,snapshot->>'signal' AS signal,
                   snapshot->>'observed_at' AS observed_at_ms,
+                  snapshot->>'expires_at_ms' AS expires_at_ms,
                   snapshot->'features'->>'strength' AS strength
                 FROM recent
                 ORDER BY received_at DESC LIMIT 24
             """,
-                    (account, self.consumers(account)),
+                    (
+                        account or "UNCONFIRMED"
+                        if self.runtime_mode == "TYPED_STRATEGY"
+                        else account,
+                        consumers_for(account, producers),
+                    ),
                 )
             )
+            if self.runtime_mode == "TYPED_STRATEGY":
+                try:
+                    with conn.transaction():
+                        signals = observe_signals(
+                            conn, signals, account=account, producers=producers
+                        )
+                except QueryCanceled:
+                    # Roll back the optional read only; don't erase confirmed
+                    # trades or falsely label missing observations unclaimed.
+                    for signal in signals:
+                        signal["observations"] = [
+                            {"status": "UNKNOWN", "reason": "OBSERVATION_TIMEOUT"}
+                        ]
             settlements = _rows(
                 conn.execute(
                     """
@@ -255,13 +302,13 @@ class DashboardData:
                   s.evidence->>'net_pnl' AS net_pnl,i.payload->>'symbol' AS symbol
                 FROM v2_settlements s JOIN v2_trade_intents i
                   ON i.intent_id=s.episode_id
-                WHERE i.environment='SANDBOX' AND i.producer IN ('s6','s8')
+                WHERE i.environment='SANDBOX' AND i.producer=ANY(%s)
                   AND i.exchange='BINANCE' AND i.product='FUTURES' AND (%s::text IS NULL OR i.account_id=%s)
                   AND s.revision=(SELECT max(x.revision) FROM v2_settlements x
                                   WHERE x.episode_id=s.episode_id)
                 ORDER BY s.settled_at ASC
             """,
-                    (account, account),
+                    (list(producers), account, account),
                 )
             )
         return {
@@ -269,6 +316,10 @@ class DashboardData:
             "scope": "BINANCE · FUTURES · TESTNET",
             "execution_account": context,
             "signal_scope": "共享市场信号；消费结果、意图和成交仅统计当前执行账户",
+            "strategy_observation": {
+                "status": producer_status,
+                "producers": list(producers),
+            },
             "summary": reports["summary"],
             "daily": reports["daily"],
             **funnel,
@@ -297,6 +348,7 @@ class DashboardData:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             context = self.context(conn)
             account = context["account_id"] if context else None
+            producers, _ = self._producers(conn, account)
             cursor = conn.execute(
                 """
                 SELECT i.intent_id::text AS id,i.created_at,i.status,i.producer,
@@ -306,10 +358,10 @@ class DashboardData:
                 JOIN v2_decision_evidence e ON e.evidence_ref=i.evidence_ref
                 LEFT JOIN v2_inbound_signals s ON s.signal_id=i.signal_id
                 WHERE i.intent_id=%s::uuid AND i.environment='SANDBOX'
-                  AND i.product='FUTURES' AND i.producer IN ('s6','s8')
+                  AND i.product='FUTURES' AND i.producer=ANY(%s)
                   AND i.exchange='BINANCE' AND (%s::text IS NULL OR i.account_id=%s)
             """,
-                (trade_id, account, account),
+                (trade_id, list(producers), account, account),
             )
             records = _rows(cursor)
             if not records:
@@ -491,6 +543,7 @@ def main():
         connect,
         os.environ["V2_DASHBOARD_TENANT"],
         runtime_mode=os.environ.get("V2_CONTROLLER_WORKER_MODE", "UNKNOWN"),
+        typed_instance=os.environ.get("V2_TYPED_INSTANCE", "causal-trend-v1"),
     )
     with _Server(("127.0.0.1", 19527), Handler) as server:
         server.serve_forever(poll_interval=0.25)

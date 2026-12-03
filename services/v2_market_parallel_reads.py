@@ -32,7 +32,7 @@ def collect_reads(
         type(inputs) is not list
         or len(inputs) > 100
         or type(workers) is not int
-        or not 1 <= workers <= 4
+        or not 1 <= workers <= 8
         or type(join_ms) is not int
         or not 1 <= join_ms <= 5000
         or type(deadline_ms) is not int

@@ -7,8 +7,14 @@ venue realized PnL or non-USDT fees make cash PnL unknown rather than zero.
 from v2_core.cash_adjustment_basis import cash_adjustment_basis_sql
 
 
-def performance(conn, account_id=None):
-    scope = "i.exchange='BINANCE' AND i.environment='SANDBOX' AND i.product='FUTURES' AND i.producer IN ('s6','s8')"
+def performance(conn, account_id=None, *, producers=("s6", "s8")):
+    # Explicit current registered producers are supplied by the dashboard.
+    # Empty means unknown/no eligible strategy, never all account history.
+    conn.execute(
+        "SELECT set_config('trade_v2.report_producers',(%s::text[])::text,true)",
+        (list(producers),),
+    )
+    scope = "i.exchange='BINANCE' AND i.environment='SANDBOX' AND i.product='FUTURES' AND i.producer=ANY(current_setting('trade_v2.report_producers')::text[])"
     if account_id is not None:
         conn.execute(
             "SELECT set_config('trade_v2.report_account',%s,true)", (account_id,)

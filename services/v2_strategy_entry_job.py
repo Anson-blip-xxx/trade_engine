@@ -94,12 +94,12 @@ def _checkpoint(write, scope, source, before, after):
         )
 
 
-def _bounds(limit, budget_ms, history_page_size, history_budget_ms):
+def _bounds(limit, budget_ms, history_page_size, history_budget_ms, *, max_limit=100):
     if any(
         type(value) is not int
         for value in (limit, budget_ms, history_page_size, history_budget_ms)
     ) or not (
-        1 <= limit <= 100
+        1 <= limit <= max_limit
         and 100 <= budget_ms <= 60000
         and 1 <= history_page_size <= 200
         and 100 <= history_budget_ms <= 5000
@@ -232,6 +232,7 @@ def run_entry_work(
     deployment_window=False,
     stop_on_prepared=False,
     market_retry_every=0,
+    history_recovery_every=5,
 ):
     """Paged cold discovery then hot consumption; no global historical sweep.
 
@@ -239,7 +240,13 @@ def run_entry_work(
     bound rows returned/attempted, not all rows examined or OS/database latency;
     the independent process owner is responsible for enforcing wall time.
     """
-    _bounds(limit, budget_ms, history_page_size, history_budget_ms)
+    _bounds(
+        limit,
+        budget_ms,
+        history_page_size,
+        history_budget_ms,
+        max_limit=200 if deployment_window is True and source == "s3" else 100,
+    )
     strategy_identifier(producer)
     if (
         type(binding) is not ManagementBinding
@@ -338,6 +345,7 @@ def run_entry_work(
             context_required=lambda _: False,
             typed_candidate_diagnostics=candidate_producer is not None,
             market_retry_every=market_retry_every,
+            history_recovery_every=history_recovery_every,
         )
         if deployment_window:
             # Explicit typed-only bounded claim windows; legacy schedulers keep

@@ -63,10 +63,13 @@ def test_release_source_dropin_is_work_capacity_not_trading_permission(monkeypat
         "V2_TYPED_QUANT_BATCH_LIMIT",
         "V2_TYPED_QUANT_BATCH_BUDGET_MS",
         "V2_TYPED_QUANT_RETRY_EVERY",
+        "V2_TYPED_DISPATCH_BUSY_BUDGET_MS",
+        "V2_TYPED_DISPATCH_BUSY_RETRY_MS",
         "V2_TYPED_TV_BATCH_LIMIT",
         "V2_TYPED_TV_BATCH_BUDGET_MS",
         "V2_TYPED_S3_BATCH_LIMIT",
         "V2_TYPED_S3_BATCH_BUDGET_MS",
+        "V2_TYPED_S3_HISTORY_RECOVERY_EVERY",
         "V2_ENTRY_IDLE_MS",
     }
     binding = configuration().entry.binding
@@ -85,10 +88,13 @@ def test_release_source_dropin_is_work_capacity_not_trading_permission(monkeypat
     assert ports.job_args[0].source_batches == (
         ("quant", 40, 6000),
         ("tv_bridge", 16, 4000),
-        ("s3", 100, 25000),
+        ("s3", 200, 25000),
     )
     assert values["V2_ENTRY_IDLE_MS"] == "100"
     assert ports.job_args[0].quant_retry_every == 3
+    assert ports.job_args[0].s3_history_recovery_every == 10
+    assert ports.job_args[0].dispatch_busy_budget_ms == 4000
+    assert ports.job_args[0].dispatch_busy_retry_ms == 100
     assert ports.job_args[0].selected_leverage == 2
 
 
@@ -843,6 +849,37 @@ def test_job_configuration_requires_exact_fixed_types(change):
 SOURCE_BATCHES = (("quant", 20, 6000), ("tv_bridge", 16, 4000), ("s3", 64, 12000))
 
 
+@pytest.mark.parametrize("prefix", ["QUANT", "TV", "ENTRY"])
+def test_only_explicit_s3_batch_can_exceed_100(monkeypatch, prefix):
+    with pytest.raises(ValueError, match="TYPED_ENTRY_BATCH_CONFIG_INVALID"):
+        source_port_config(monkeypatch, {f"V2_TYPED_{prefix}_BATCH_LIMIT": "101"})
+
+
+@pytest.mark.parametrize("bad", [True, 4, 21, 10.0, "10"])
+def test_s3_history_share_requires_bounded_integer(bad):
+    with pytest.raises(ValueError, match="TYPED_STRATEGY_JOB_CONFIG_REQUIRED"):
+        replace(configuration(), s3_history_recovery_every=bad)
+
+
+def test_s3_capacity_keeps_generic_and_other_sources_unchanged(monkeypatch):
+    config = source_port_config(
+        monkeypatch,
+        {
+            "V2_TYPED_S3_BATCH_LIMIT": "200",
+            "V2_TYPED_S3_BATCH_BUDGET_MS": "25000",
+            "V2_TYPED_S3_HISTORY_RECOVERY_EVERY": "10",
+        },
+    )
+    assert config.entry.limit == 40
+    assert config.quant_retry_every == 5
+    assert config.s3_history_recovery_every == 10
+    assert config.source_batches == (
+        ("quant", 40, 20000),
+        ("tv_bridge", 40, 20000),
+        ("s3", 200, 25000),
+    )
+
+
 def source_port_config(monkeypatch, values):
     binding = configuration().entry.binding
     target = {
@@ -906,7 +943,7 @@ def test_partial_source_batch_configuration_falls_back_field_by_field(monkeypatc
     "suffix,value",
     [
         ("LIMIT", "0"),
-        ("LIMIT", "101"),
+        ("LIMIT", "201"),
         ("LIMIT", "1.5"),
         ("LIMIT", True),
         ("BUDGET_MS", "99"),
@@ -979,6 +1016,7 @@ def test_runtime_source_batch_only_changes_consumption_bounds(
     value.config = replace(
         value.config,
         source_batches=SOURCE_BATCHES if configured else (),
+        s3_history_recovery_every=10,
     )
     calls = {}
 
@@ -1007,6 +1045,11 @@ def test_runtime_source_batch_only_changes_consumption_bounds(
     )
     assert (work["limit"], work["budget_ms"]) == expected
     assert work["source"] == source
+    assert (
+        work["history_recovery_every"] == value.config.s3_history_recovery_every
+        if source == "s3"
+        else work["history_recovery_every"] == 5
+    )
     assert work["history_page_size"] == value.config.entry.history_page_size
     assert work["history_budget_ms"] == value.config.entry.history_budget_ms
     assert calls["dispatch_prepared"]["limit"] == 1

@@ -1,0 +1,5 @@
+{
+  "batch_symbols": 32,
+  "background_slots": 8,
+  "interval_ms": 100
+}

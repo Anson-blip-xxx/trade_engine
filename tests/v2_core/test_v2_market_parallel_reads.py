@@ -34,8 +34,9 @@ def collect(inputs, read, **changes):
     )
 
 
-def test_exactly_four_inflight_reads_and_result_order_are_bounded():
-    barrier = threading.Barrier(4)
+@pytest.mark.parametrize("workers", [4, 8])
+def test_inflight_reads_and_result_order_are_bounded(workers):
+    barrier = threading.Barrier(workers)
     lock = threading.Lock()
     current = peak = 0
     threads = set()
@@ -51,9 +52,9 @@ def test_exactly_four_inflight_reads_and_result_order_are_bounded():
             current -= 1
         return value * 2
 
-    result = collect(list(range(12)), read)
-    assert result == [{"value": n * 2} for n in range(12)]
-    assert peak == 4 and len(threads) == 4
+    result = collect(list(range(workers * 3)), read, workers=workers)
+    assert result == [{"value": n * 2} for n in range(workers * 3)]
+    assert peak == workers and len(threads) == workers
     assert not any(t.name == "market-public-read" for t in threading.enumerate())
 
 
@@ -142,7 +143,7 @@ def test_fatal_worker_failure_is_not_an_ordinary_retry():
     assert not issubclass(MarketReadShutdownFailed, Exception)
 
 
-@pytest.mark.parametrize("workers", [0, 5, True, "4"])
+@pytest.mark.parametrize("workers", [0, 9, True, "4"])
 def test_worker_count_is_strictly_bounded(workers):
     with pytest.raises(ValueError, match="PORTS_REQUIRED"):
         collect([0], lambda x: x, workers=workers)
@@ -159,13 +160,13 @@ def test_invalid_deadline_is_rejected_before_spawning(value):
         collect([0], lambda x: x, deadline_ms=value)
 
 
-@pytest.mark.parametrize("value", ["0", "5", "04", "4.0", "", 4, True, []])
+@pytest.mark.parametrize("value", ["0", "9", "08", "8.0", "", 8, True, []])
 def test_invalid_process_worker_config_fails_closed(value):
     with pytest.raises(ValueError, match="COLLECT_WORKERS_INVALID"):
         entry.configured_collect_workers({"V2_MARKET_COLLECT_WORKERS": value})
 
 
-@pytest.mark.parametrize("value", ["1", "2", "3", "4"])
+@pytest.mark.parametrize("value", [str(n) for n in range(1, 9)])
 def test_explicit_process_worker_config(value):
     assert entry.configured_collect_workers(
         {"V2_MARKET_COLLECT_WORKERS": value}
@@ -174,8 +175,9 @@ def test_explicit_process_worker_config(value):
     assert "collect_workers" not in MarketPolicy().values()
 
 
-def test_one_transport_keeps_per_request_connections_and_original_weight_gate():
-    barrier = threading.Barrier(4)
+@pytest.mark.parametrize("workers", [4, 8])
+def test_one_transport_keeps_per_request_connections_and_original_weight_gate(workers):
+    barrier = threading.Barrier(workers)
     lock = threading.Lock()
     weights, connections = [], []
 
@@ -228,16 +230,16 @@ def test_one_transport_keeps_per_request_connections_and_original_weight_gate():
             },
         )
 
-    result = collect(["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"], read)
-    assert result == [
-        {"value": []},
-        {"reason": "PUBLIC_TRANSPORT_FAILURE"},
-        {"value": []},
-        {"value": []},
+    names = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"] + [
+        f"COIN{index}USDT" for index in range(workers - 4)
     ]
-    assert weights == [1] * 4 and len(connections) == 4
+    result = collect(names, read, workers=workers)
+    expected = [{"value": []} for _ in names]
+    expected[1] = {"reason": "PUBLIC_TRANSPORT_FAILURE"}
+    assert result == expected
+    assert weights == [1] * workers and len(connections) == workers
     assert all(conn.closed for conn in connections)
-    assert len({conn.owner for conn in connections}) == 4
+    assert len({conn.owner for conn in connections}) == workers
 
 
 def test_factory_keeps_serial_default_and_binds_stop_to_explicit_parallel_mode():
@@ -446,10 +448,14 @@ def hub_scene(monkeypatch, *, failed=(), stop=None, archive_failed=False):
     return hub, public, archive, cache, writes
 
 
-def test_parallel_hub_keeps_archive_cache_head_and_publication_on_owner(monkeypatch):
+@pytest.mark.parametrize("workers", [4, 8])
+def test_parallel_hub_keeps_archive_cache_head_and_publication_on_owner(
+    monkeypatch, workers
+):
     hub, public, archive, _, writes = hub_scene(monkeypatch)
+    hub.collect_workers = workers
     result = hub.run_once()
-    assert result["collect_workers"] == 4
+    assert result["collect_workers"] == workers
     assert len(result["results"]) == 5
     assert all(row["status"] == "CURRENT" for row in result["results"])
     assert len(public.calls) == 5 and len(archive.inserts) == 1
@@ -458,6 +464,16 @@ def test_parallel_hub_keeps_archive_cache_head_and_publication_on_owner(monkeypa
         < writes.index("CACHE_WRITE")
         < writes.index("PUBLISH")
     )
+    assert set(result["phase_ms"]) == {
+        "selection",
+        "collection",
+        "archive",
+        "publication",
+    }
+    assert all(
+        type(value) is int and value >= 0 for value in result["phase_ms"].values()
+    )
+    assert sum(result["phase_ms"].values()) <= result["elapsed_ms"]
 
 
 def test_parallel_hub_isolates_one_read_failure_and_commits_successes_once(monkeypatch):

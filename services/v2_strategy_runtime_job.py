@@ -47,6 +47,9 @@ class StrategyJobConfig:
     scan_limit: int = 100
     source_batches: tuple = ()
     quant_retry_every: int = 5
+    s3_history_recovery_every: int = 5
+    dispatch_busy_budget_ms: int = 0
+    dispatch_busy_retry_ms: int = 100
 
     def __post_init__(self):
         if (
@@ -59,6 +62,12 @@ class StrategyJobConfig:
             or not 1 <= self.scan_limit <= 100
             or type(self.quant_retry_every) is not int
             or (self.quant_retry_every != 0 and not 3 <= self.quant_retry_every <= 20)
+            or type(self.s3_history_recovery_every) is not int
+            or not 5 <= self.s3_history_recovery_every <= 20
+            or type(self.dispatch_busy_budget_ms) is not int
+            or not 0 <= self.dispatch_busy_budget_ms <= 5000
+            or type(self.dispatch_busy_retry_ms) is not int
+            or not 50 <= self.dispatch_busy_retry_ms <= 500
         ):
             raise ValueError("TYPED_STRATEGY_JOB_CONFIG_REQUIRED")
         if type(self.source_batches) is not tuple:
@@ -76,7 +85,7 @@ class StrategyJobConfig:
                 or item[0] not in {"quant", "tv_bridge", "s3"}
                 or item[0] in sources
                 or type(item[1]) is not int
-                or not 1 <= item[1] <= 100
+                or not 1 <= item[1] <= (200 if item[0] == "s3" else 100)
                 or type(item[2]) is not int
                 or not 100 <= item[2] <= 60000
             ):
@@ -130,7 +139,12 @@ def typed_entry_ports_for(tenant, target, values):
         source_batches = tuple(
             (
                 source,
-                bounded_setting(f"V2_TYPED_{prefix}_BATCH_LIMIT", batch_limit, 1, 100),
+                bounded_setting(
+                    f"V2_TYPED_{prefix}_BATCH_LIMIT",
+                    batch_limit,
+                    1,
+                    200 if source == "s3" else 100,
+                ),
                 bounded_setting(
                     f"V2_TYPED_{prefix}_BATCH_BUDGET_MS", batch_budget, 100, 60000
                 ),
@@ -163,6 +177,15 @@ def typed_entry_ports_for(tenant, target, values):
         int(leverage),
         source_batches=source_batches,
         quant_retry_every=bounded_setting("V2_TYPED_QUANT_RETRY_EVERY", 5, 0, 20),
+        s3_history_recovery_every=bounded_setting(
+            "V2_TYPED_S3_HISTORY_RECOVERY_EVERY", 5, 5, 20
+        ),
+        dispatch_busy_budget_ms=bounded_setting(
+            "V2_TYPED_DISPATCH_BUSY_BUDGET_MS", 0, 0, 5000
+        ),
+        dispatch_busy_retry_ms=bounded_setting(
+            "V2_TYPED_DISPATCH_BUSY_RETRY_MS", 100, 50, 500
+        ),
     )
     return EntryPorts(
         binding, typed_runtime_job, (config,), ("quant", "tv_bridge", "s3")
@@ -948,6 +971,9 @@ def _run_connected_typed_runtime_job(stop, config, source, metrics, connect):
                 candidate_producer=producer,
                 stop_on_prepared=True,
                 market_retry_every=config.quant_retry_every if source == "quant" else 0,
+                history_recovery_every=(
+                    config.s3_history_recovery_every if source == "s3" else 5
+                ),
                 maintenance=SignalMaintenance(
                     connect,
                     binding=binding,
@@ -1072,6 +1098,13 @@ def dispatch_prepared(
                 (*asdict(consumer).values(), config.entry.producer, after, limit),
             ).fetchall()
     results = {}
+    # Only the runner's exact pre-CAS lock-busy outcome is retryable here.
+    # Do not make a fresh quote wait behind the next source's whole batch.
+    # The one shared wall budget covers this call, not each selected order;
+    # every attempt re-enters the ordinary risk/TTL/fence/CAS checks. No DB
+    # transaction or account protocol lock is held while waiting.
+    retry_deadline = time.monotonic() + config.dispatch_busy_budget_ms / 1000
+    busy_retries = 0
     for (order_id,) in rows:
         if stop.is_set():
             break
@@ -1083,6 +1116,41 @@ def dispatch_prepared(
             )
         try:
             results[order_id] = runtime.execution.dispatch(order_id)
+            while (
+                results[order_id] == "DEFERRED_ACCOUNT_PROTOCOL_BUSY"
+                and not stop.is_set()
+                and config.dispatch_busy_budget_ms > 0
+            ):
+                remaining = retry_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if stop.wait(min(config.dispatch_busy_retry_ms / 1000, remaining)):
+                    break
+                if stop.is_set() or time.monotonic() >= retry_deadline:
+                    break
+                # Ownership may change during the interruptible wait. The
+                # runner also checks the immutable decision expiry; an expired
+                # order is cancelled, never renewed or blindly resubmitted.
+                with write():
+                    pass
+                busy_retries += 1
+                results[order_id] = runtime.execution.dispatch(order_id)
         except Exception:  # noqa: BLE001 - next job reconciles original identity, never blind POST
             results[order_id] = "RECONCILIATION_REQUIRED"
+    if busy_retries:
+        try:
+            print(
+                json.dumps(
+                    {
+                        "component": "typed-entry-busy-retry",
+                        "retry_count": busy_retries,
+                        "budget_ms": config.dispatch_busy_budget_ms,
+                        "stopped": stop.is_set(),
+                    },
+                    separators=(",", ":"),
+                ),
+                flush=True,
+            )
+        except Exception:  # noqa: BLE001,S110 - diagnostics never control orders
+            pass
     return results

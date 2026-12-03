@@ -18,13 +18,14 @@ function renderMetrics(data) {
   $("view-context-note").hidden = !workspace || (!workspace.requested.account && workspace.requested.environment === "SANDBOX") || (workspace.requested.account === account?.registry_id && workspace.requested.environment === "SANDBOX");
   const phaseLabel = {ACTIVE:'执行已确认',DRAINING:'正在退出旧仓位',BLOCKED:'执行阻塞，未确认交易运行',STARTING:'正在启动，尚未就绪',STOPPED:'执行已停止'};
   $("execution-account").textContent=account ? `当前路由账户：${account.alias} · Testnet · ${phaseLabel[account.phase] || '执行状态未知'}${account.blockers?.length ? ' · 阻塞/限制：' + account.blockers.join('、') : ''}` : '执行账户未知';
+  if(data.strategy_observation?.status === "REGISTERED_DEPLOYMENT") $("execution-account").textContent += " · 当前策略统计："+data.strategy_observation.producers.join("、");
   const s = data.summary;
   $("pnl").textContent = money(s.realized_pnl);
   $("pnl").className = "metric-main " + (Number(s.realized_pnl) >= 0 ? "positive" : "negative");
-  $("open").textContent = s.open_positions;
-  $("intents").textContent = s.trade_intents;
+  $("open").textContent = s.open_positions ?? "—";
+  $("intents").textContent = s.trade_intents ?? "—";
   $("winrate").textContent = s.win_rate == null ? "—" : s.win_rate + "%";
-  $("settled").textContent = s.settled_trades + " 笔已结算交易";
+  $("settled").textContent = s.settled_trades == null ? "策略统计范围未确认" : s.settled_trades + " 笔已结算交易";
   $("asof").textContent = "更新于 " + at(data.as_of) + " · UTC+8";
 }
 function renderChart(data) {
@@ -51,7 +52,9 @@ function renderAccounting(data) {
 }
 function renderFunnel(data) {
   const status = data.signal_funnel_status;
-  $("signal-funnel").innerHTML = status === "DEFERRED" ? '<div class="placeholder">信号统计独立加载中…</div>' : status === "TIMEOUT" || status === "UNAVAILABLE" ? '<div class="placeholder">信号统计暂不可用，等待下次刷新；不影响已展示的交易与持仓数据。</div>' : (data.signal_funnel || []).map(row => `<div class="detail-row"><strong>${esc(sourceName(row.source))}</strong><br>收到 ${num(row.received,0)} → 已处理 ${num(row.processed,0)} → 形成意图 ${num(row.intents,0)} → 开仓成交 ${num(row.filled,0)}</div>`).join("") || '<div class="placeholder">今日尚未收到信号</div>';
+  const sample = status === "BOUNDED_SAMPLE";
+  const note = sample ? `<div class="placeholder">当日最近有界样本（每来源最多 ${num(data.signal_funnel_limit_per_source,0)} 条），不是全天总量。尝试、回执、意图与成交分别统计。</div>` : "";
+  $("signal-funnel").innerHTML = status === "DEFERRED" ? '<div class="placeholder">信号统计独立加载中…</div>' : status === "TIMEOUT" || status === "UNAVAILABLE" || status === "UNKNOWN_SCOPE" ? '<div class="placeholder">信号统计暂不可用，等待下次刷新；不影响已展示的交易与持仓数据。</div>' : note + ((data.signal_funnel || []).map(row => `<div class="detail-row"><strong>${esc(sourceName(row.source))}</strong><br>收到 ${num(row.received,0)}${sample ? " → 已尝试 "+num(row.attempted,0):""} → ${sample ? "终态回执":"已处理"} ${num(row.processed,0)} → 形成意图 ${num(row.intents,0)} → 开仓成交 ${num(row.filled,0)}${sample ? `<br>${at(row.from)} ～ ${at(row.to)}${row.truncated ? " · 更早信号未纳入":""}`:""}</div>`).join("") || '<div class="placeholder">今日尚未收到信号</div>');
 }
 async function refreshFunnel(snapshot) {
   state.funnelController?.abort();
@@ -94,8 +97,14 @@ function renderTrades(data) {
     return `<tr data-id="${esc(t.id)}"><td class="symbol-cell"><strong>${esc(t.symbol)}</strong><small>${esc(t.producer?.toUpperCase())} · ${esc(t.event_type || t.signal_source || "方向策略")}</small></td><td><span class="side ${t.side === "BUY" ? "long":"short"}">${t.side === "BUY" ? "做多":"做空"}</span></td><td><span class="badge ${t.settled_at ? "done":held(t) ? "wait":""}">${label}</span></td><td>${num(t.entry_price,8)}</td><td>${num(t.open_qty,8)}</td><td class="${Number(pnl) >= 0 ? "positive":"negative"}">${pnl == null ? "—" : money(pnl)}</td><td>${at(t.created_at)}</td><td><button class="text-button" aria-label="查看 ${esc(t.symbol)} 交易详情">详情 →</button></td></tr>`;
   }).join("") : '<tr><td colspan="8" class="empty-cell">没有符合条件的交易</td></tr>';
 }
+function signalObservation(o) {
+  const names = {UNKNOWN:"状态未知",UNCLAIMED:"尚未领取",PROCESSING:"正在处理",CANDIDATE:"已形成候选，尚非订单",EVALUATED_WAIT:"已评估，条件未满足",RETRY_ERROR:"数据或评估异常，等待重试",ATTEMPTED:"已尝试，结果尚未记录",RECEIPT:"已有回执",EXPIRED:"信号已过期",ORDER:"订单状态"};
+  if(o.status === "ORDER") return esc(names.ORDER)+" · "+(o.orders || []).map(x=>esc(x.status)+" · 实际成交数量 "+esc(x.filled_quantity)).join(" / ");
+  const reason = o.status === "EXPIRED" ? (o.reason === "ATTEMPTED" ? "已记录尝试（时点未核验，不代表成交）":"未观察到尝试") : o.reason;
+  return esc(names[o.status] || names.UNKNOWN)+" · "+esc(o.outcome ? o.outcome+" · "+reason:reason)+(Number.isInteger(o.attempts) ? " · 尝试 "+o.attempts+" 次":"");
+}
 function renderSignals(data) {
-  $("signal-list").innerHTML = data.signals.length ? data.signals.map((s) => `<div class="signal"><div class="signal-top"><strong>${esc(s.symbol)}</strong><span class="signal-source">${esc(sourceName(s.source))}</span></div><div class="signal-event">${esc(s.signal)}</div><div class="signal-time">触发 ${atMs(s.observed_at_ms)} · 收到 ${at(s.received_at)}${s.strength ? " · 强度 "+esc(s.strength):""}</div><div class="signal-time">${(s.decisions || []).map(d=>esc(d.outcome)+" · "+esc(d.reason)).join("<br>") || "等待处理"}</div></div>`).join("") : '<div class="placeholder">暂无近期信号</div>';
+  $("signal-list").innerHTML = data.signals.length ? data.signals.map((s) => `<div class="signal"><div class="signal-top"><strong>${esc(s.symbol)}</strong><span class="signal-source">${esc(sourceName(s.source))}</span></div><div class="signal-event">${esc(s.signal)}</div><div class="signal-time">触发 ${atMs(s.observed_at_ms)} · 收到 ${at(s.received_at)}${s.strength ? " · 强度 "+esc(s.strength):""}</div><div class="signal-time">${s.observations ? s.observations.map(signalObservation).join("<br>") : (s.decisions || []).map(d=>esc(d.outcome)+" · "+esc(d.reason)).join("<br>") || "等待处理"}</div></div>`).join("") : '<div class="placeholder">暂无近期信号</div>';
 }
 function renderHealth(data) {
   const health=data.health || [], stale=health.some(x=>!Number.isFinite(x.payload?.observed_at_ms) || Date.now()-x.payload.observed_at_ms>60000 || x.payload.observed_at_ms>Date.now()+5000);
