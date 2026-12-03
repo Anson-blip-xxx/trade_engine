@@ -13,7 +13,7 @@ from psycopg import sql
 
 from tests.support.v2_admission import database as database_fixture
 from tests.support.v2_admission import strategy_worker
-from v2_core.ready_queue import bounded_discovery_page
+from v2_core.ready_queue import bounded_claim_page, bounded_discovery_page
 from v2_core.scheduling import StrategyScheduler
 from v2_core.strategy import StrategyDecision
 
@@ -71,7 +71,7 @@ def test_hot_discovery_528_tail_has_independent_100_row_pages(database):
     for run in range(6):
         scheduler = queue(value)  # every production batch is disposable
         assert scheduler.run_once(1, hot_only=True, discover_only=True) == {}
-        assert scheduler.last_run_diagnostics["hot_discovery_scanned"] <= 100
+        assert scheduler.last_run_diagnostics["hot_discovery_scanned"] <= 200
         with database() as conn:
             rows = conn.execute(
                 "SELECT signal_id::text,attempts FROM v2_strategy_tasks WHERE consumer=%s",
@@ -236,7 +236,11 @@ def test_empty_or_locked_windows_have_hard_read_bound(database, monkeypatch):
     assert queue(value).run_once(40, hot_only=True) == {}
     assert len(calls) == 4
     assert all(
-        page["live_scanned"] <= 100 and page["history_scanned"] <= 100 for page in calls
+        page["live_scanned"] <= 200
+        and page["live_head_scanned"] <= 100
+        and page["live_rotating_scanned"] <= 100
+        and page["history_scanned"] <= 100
+        for page in calls
     )
 
 
@@ -257,7 +261,7 @@ def test_future_input_cannot_create_intent_or_receipt(database):
 
 
 def test_hot_discovery_real_statement_is_bounded_before_large_task_probes(database):
-    statements = []
+    statements, input_reads = [], []
 
     @contextmanager
     def recorded():
@@ -270,6 +274,10 @@ def test_hot_discovery_real_statement_is_bounded_before_large_task_probes(databa
                         and "WITH undiscovered AS MATERIALIZED" in query
                     ):
                         statements.append((query, args[0]))
+                    if isinstance(query, str) and query.startswith(
+                        "SELECT signal_id,((snapshot->>'expires_at_ms')"
+                    ):
+                        input_reads.append((query, args[0]))
                     return conn.execute(query, *args, **kwargs)
 
                 def __getattr__(self, name):
@@ -292,10 +300,12 @@ def test_hot_discovery_real_statement_is_bounded_before_large_task_probes(databa
         ):
             conn.execute(sql.SQL("ANALYZE {}").format(sql.Identifier(relation)))
     assert queue(value).run_once(1, hot_only=True, discover_only=True) == {}
-    assert len(statements) == 1
-    query, parameters = statements[0]
-    assert len(parameters[0]) == 100
-    assert parameters[-1] == 100
+    assert queue(value).run_once(1, hot_only=True, discover_only=True) == {}
+    assert len(statements) == 2
+    assert len(statements[0][1][0]) == 100
+    query, parameters = statements[1]
+    assert len(parameters[0]) == 200
+    assert parameters[-1] == 200
 
     def nodes(node):
         yield node
@@ -322,6 +332,20 @@ def test_hot_discovery_real_statement_is_bounded_before_large_task_probes(databa
             node.get("Node Type") == "Seq Scan"
             and node.get("Relation Name") in {"v2_strategy_tasks", "v2_inbound_signals"}
             for node in nodes(plan["Plan"])
+        )
+        # The second call reads rotation then head. Explain the actual head
+        # statement too: its LIMIT must precede all historical task probes.
+        head_query, head_parameters = input_reads[-1]
+        assert ">(%s,%s::uuid)" not in head_query
+        head_plan = conn.execute(
+            "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) " + head_query, head_parameters
+        ).fetchone()[0][0]["Plan"]
+        assert head_plan["Node Type"] == "Limit"
+        assert head_plan["Actual Rows"] <= 100
+        assert not any(node["Node Type"] == "Seq Scan" for node in nodes(head_plan))
+        assert any(
+            node.get("Index Name") == "v2_signals_typed_history_seek"
+            for node in nodes(head_plan)
         )
 
 
@@ -353,6 +377,240 @@ def test_discovery_checkpoint_rolls_back_and_revisits_late_input(database):
     with database() as conn:
         assert bounded_discovery_page(conn, **{**kwargs, "source": "s3"}) == []
         assert bounded_discovery_page(conn, **{**kwargs, "environment": "LIVE"}) == []
+
+
+def set_cursors(conn, consumer, *, identity=200, expiry=50003):
+    conn.execute(
+        "INSERT INTO v2_strategy_claim_cursors(consumer,source,environment,"
+        "live_expiry_ms,live_signal_id,discovery_expiry_ms,discovery_signal_id) "
+        "VALUES(%s,'tv_bridge','SANDBOX',%s,%s,%s,%s)",
+        (consumer, expiry, str(UUID(int=identity)), expiry, str(UUID(int=identity))),
+    )
+
+
+def test_head_and_rotation_are_both_inserted_without_truncating_cursor_page(database):
+    value = worker(database, deferred=True)
+    with database() as conn:
+        identities = seed(conn, 200, offset=100, expires=50003)
+        set_cursors(conn, value.scope.consumer)
+    scheduler = queue(value)
+    assert scheduler.run_once(1, hot_only=True, discover_only=True) == {}
+    assert scheduler.last_run_diagnostics["hot_discovery_scanned"] == 200
+    with database() as conn:
+        assert {
+            row[0]
+            for row in conn.execute(
+                "SELECT signal_id::text FROM v2_strategy_tasks"
+            ).fetchall()
+        } == identities
+        assert conn.execute(
+            "SELECT discovery_signal_id::text FROM v2_strategy_claim_cursors"
+        ).fetchone() == (str(UUID(int=300)),)
+
+
+def test_union_insert_failure_rolls_back_discovery_checkpoint_and_all_tasks(database):
+    @contextmanager
+    def failing_connection():
+        with database() as conn:
+
+            class Connection:
+                def execute(self, query, *args, **kwargs):
+                    result = conn.execute(query, *args, **kwargs)
+                    if (
+                        isinstance(query, str)
+                        and "WITH undiscovered AS MATERIALIZED" in query
+                    ):
+                        raise ValueError("QA_INSERT_COMMIT_FAILURE")
+                    return result
+
+                def __getattr__(self, name):
+                    return getattr(conn, name)
+
+            yield Connection()
+
+    value = worker(failing_connection, deferred=True)
+    with database() as conn:
+        seed(conn, 200, offset=100, expires=50003)
+        set_cursors(conn, value.scope.consumer)
+    with pytest.raises(ValueError, match="QA_INSERT_COMMIT_FAILURE"):
+        queue(value).run_once(1, hot_only=True, discover_only=True)
+    with database() as conn:
+        assert conn.execute("SELECT count(*) FROM v2_strategy_tasks").fetchone() == (0,)
+        assert conn.execute(
+            "SELECT discovery_signal_id::text FROM v2_strategy_claim_cursors"
+        ).fetchone() == (str(UUID(int=200)),)
+    queue(worker(database, deferred=True)).run_once(
+        1, hot_only=True, discover_only=True
+    )
+    with database() as conn:
+        assert conn.execute("SELECT count(*) FROM v2_strategy_tasks").fetchone() == (
+            200,
+        )
+
+
+def test_committed_late_head_is_discovered_and_claimed_next_batch_not_after_wrap(
+    database,
+):
+    value = worker(database, deferred=True)
+    with database() as conn:
+        seed(conn, 300, offset=100, expires=50003)
+        tasks(conn, value.scope.consumer)
+        # Most of the head is already complete, while rotating tasks are retries.
+        conn.execute(
+            "UPDATE v2_strategy_tasks SET completed_at=clock_timestamp() "
+            "WHERE signal_id<=%s::uuid",
+            (str(UUID(int=199)),),
+        )
+        conn.execute(
+            "UPDATE v2_strategy_tasks SET attempts=8,error_code='QA_RETRY' "
+            "WHERE completed_at IS NULL"
+        )
+        set_cursors(conn, value.scope.consumer)
+    # The input commits behind an already-advanced discovery cursor. Separate
+    # connections exercise real visibility, not a sequential in-memory model.
+    with database() as delayed:
+        late = seed(delayed, 1, expires=50003)
+        with database() as conn:
+            before_commit = bounded_discovery_page(
+                conn,
+                consumer=value.scope.consumer,
+                source="tv_bridge",
+                environment="SANDBOX",
+                now=3,
+            )
+            assert not late & {str(identity) for identity in before_commit}
+    assert 50003 - value.runtime._now() == 50000
+    result = queue(value).run_once(1, hot_only=True)
+    assert set(result) == late
+    with database() as conn:
+        assert conn.execute(
+            "SELECT attempts,completed_at,lease_token FROM v2_strategy_tasks "
+            "WHERE signal_id=%s",
+            (next(iter(late)),),
+        ).fetchone() == (1, None, None)
+        # Head recovery does not rewind or jump the original live checkpoint.
+        assert conn.execute(
+            "SELECT live_signal_id::text FROM v2_strategy_claim_cursors"
+        ).fetchone() == (str(UUID(int=200)),)
+        assert conn.execute("SELECT count(*) FROM v2_trade_intents").fetchone() == (0,)
+
+
+def test_head_revisit_keeps_rotation_and_history_bounded_and_rollback_safe(database):
+    value = worker(database, deferred=True)
+    with database() as conn:
+        seed(conn, 300, offset=100, expires=50003)
+        late = seed(conn, 1, expires=50003)
+        old = seed(conn, 2, offset=1000, expires=2)
+        tasks(conn, value.scope.consumer)
+        set_cursors(conn, value.scope.consumer)
+        conn.execute(
+            "UPDATE v2_strategy_claim_cursors SET ready_signal_id=%s",
+            (str(UUID(int=1000)),),
+        )
+    kwargs = {
+        "consumer": value.scope.consumer,
+        "source": "tv_bridge",
+        "environment": "SANDBOX",
+        "now": 3,
+        "mode": "READY",
+        "size": 100,
+        "advance_live": False,
+    }
+    with database() as conn:
+        page = bounded_claim_page(conn, **kwargs)
+        conn.rollback()
+    with database() as conn:
+        assert bounded_claim_page(conn, **kwargs) == page
+        assert conn.execute(
+            "SELECT live_signal_id::text FROM v2_strategy_claim_cursors"
+        ).fetchone() == (str(UUID(int=200)),)
+    assert late <= {str(identity) for identity in page["live_head_ids"]}
+    assert not late & page["live_positions"].keys()
+    assert {str(identity) for identity in page["history_ids"]} == old
+    assert {str(identity) for identity in page["live_rotating_ids"]} == {
+        str(UUID(int=n)) for n in range(201, 301)
+    }
+    assert len(page["signal_ids"]) == 202
+    assert page["live_tail"] == (50003, UUID(int=300))
+
+
+def test_rotating_tail_progresses_with_continuously_new_head_first_attempts(database):
+    value = worker(database, deferred=True)
+    with database() as conn:
+        current = seed(conn, 300, offset=100, expires=50003)
+        tasks(conn, value.scope.consumer)
+        set_cursors(conn, value.scope.consumer)
+        conn.execute(
+            "UPDATE v2_strategy_tasks SET completed_at=clock_timestamp() "
+            "WHERE signal_id<=%s::uuid",
+            (str(UUID(int=200)),),
+        )
+    tail_seen, head_seen = set(), set()
+    for run in range(6):
+        with database() as conn:
+            fresh = seed(conn, 5, offset=run * 5, expires=50003)
+        result = queue(value).run_once(10, hot_only=True)
+        tail_seen.update(set(result) & current)
+        head_seen.update(set(result) & fresh)
+    assert len(tail_seen) >= 20
+    assert len(head_seen) >= 20
+    assert all(UUID(identity).int > 200 for identity in tail_seen)
+
+
+@pytest.mark.parametrize("claim", [False, True])
+def test_pure_head_union_retains_only_rotating_cursor_and_physical_bounds(claim):
+    class Connection:
+        calls = None
+
+        def __init__(self):
+            self.calls = []
+            self.rows = []
+
+        def execute(self, query, parameters):
+            self.calls.append((query, parameters))
+            if "FROM v2_inbound_signals" in query:
+                start = 201 if ">(%s,%s::uuid)" in query else 1
+                self.rows = [(UUID(int=start + i), 50003) for i in range(2)]
+            elif "FROM v2_strategy_ready" in query:
+                self.rows = [(UUID(int=1001),)]
+            return self
+
+        def fetchone(self):
+            return (
+                (50003, UUID(int=200), None, False) if claim else (50003, UUID(int=200))
+            )
+
+        def fetchall(self):
+            return self.rows
+
+    conn = Connection()
+    kwargs = {
+        "consumer": "qa",
+        "source": "s3",
+        "environment": "SANDBOX",
+        "now": 3,
+        "size": 2,
+    }
+    if claim:
+        page = bounded_claim_page(conn, **kwargs, mode="READY", advance_live=False)
+        assert page["live_positions"] == {
+            str(UUID(int=i)): (50003, UUID(int=i)) for i in (201, 202)
+        }
+        assert page["live_tail"] == (50003, UUID(int=202))
+        assert page["live_checkpoint"] == (50003, UUID(int=200))
+        assert set(page["live_ids"]) == {UUID(int=i) for i in (1, 2, 201, 202)}
+        assert page["history_ids"] == [UUID(int=1001)]
+        assert conn.calls[-1][1][:2] == (50003, UUID(int=200))
+    else:
+        assert set(bounded_discovery_page(conn, **kwargs)) == {
+            UUID(int=i) for i in (1, 2, 201, 202)
+        }
+        assert conn.calls[-1][1][:2] == (50003, UUID(int=202))
+    live_queries = [call for call in conn.calls if "FROM v2_inbound_signals" in call[0]]
+    assert len(live_queries) == 2
+    assert all(
+        query.endswith("LIMIT %s") and args[-1] == 2 for query, args in live_queries
+    )
 
 
 def test_legacy_hot_discovery_retains_original_execution_limit(database):

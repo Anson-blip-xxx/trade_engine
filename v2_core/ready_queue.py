@@ -79,12 +79,25 @@ BOUNDED_TASKS_CTE = """bounded_tasks AS MATERIALIZED (
 BOUNDED_TASKS_SOURCE = "bounded_tasks q JOIN v2_strategy_tasks t ON t.ctid=q.task_tid"
 
 
-def bounded_discovery_page(conn, *, consumer, source, environment, now, size=100):
-    """Read a physical live-input page before task probes, with a durable wrap.
+def _live_head(conn, *, source, environment, now, size):
+    """Revisit a bounded valid prefix, without moving any rotation cursor."""
+    return conn.execute(
+        "SELECT signal_id,((snapshot->>'expires_at_ms')::bigint) AS expiry "
+        "FROM v2_inbound_signals WHERE source=%s AND environment=%s "
+        "AND ((snapshot->>'expires_at_ms')::bigint)>%s "
+        "ORDER BY ((snapshot->>'expires_at_ms')::bigint),signal_id LIMIT %s",
+        (source, environment, now, size),
+    ).fetchall()
 
-    This cursor is independent of claiming and never certifies completion. Late
-    commits behind it are found on the next wrap. Insertions and this checkpoint
-    must commit in the same transaction, so a failed insertion cannot lose work.
+
+def bounded_discovery_page(conn, *, consumer, source, environment, now, size=100):
+    """Read a rotating page plus the current head before bounded task probes.
+
+    A late commit behind the cursor must not wait a full rotation of the live
+    set. Revisit its earliest valid prefix each time, retaining rotation for
+    fairness beyond that prefix. Each physical read is bounded by size; their
+    deduplicated union is at most 2*size. Only the rotating page advances the
+    cursor. All returned identities and this checkpoint must commit together.
     """
     if type(size) is not int or not 1 <= size <= 200 or type(now) is not int or now < 0:
         raise ValueError("BOUNDED_DISCOVERY_PAGE_REQUIRED")
@@ -112,13 +125,18 @@ def bounded_discovery_page(conn, *, consumer, source, environment, now, size=100
         + "ORDER BY ((snapshot->>'expires_at_ms')::bigint),signal_id LIMIT %s",
         (source, environment, now, *((expiry, identity) if after else ()), size),
     ).fetchall()
+    head = (
+        _live_head(conn, source=source, environment=environment, now=now, size=size)
+        if after
+        else rows
+    )
     next_cursor = (rows[-1][1], rows[-1][0]) if len(rows) == size else (None, None)
     conn.execute(
         "UPDATE v2_strategy_claim_cursors SET discovery_expiry_ms=%s,discovery_signal_id=%s,"
         "updated_at=clock_timestamp() WHERE (consumer,source,environment)=(%s,%s,%s)",
         (*next_cursor, *key),
     )
-    return [row[0] for row in rows]
+    return list(dict.fromkeys(row[0] for row in rows + head))
 
 
 def checkpoint_claim_live(conn, *, consumer, source, environment, cursor):
@@ -136,6 +154,8 @@ def bounded_claim_page(
     """Two independent seek windows; cursors are hints, never task authority.
 
     The live lane prevents an old, large ready set from delaying current input.
+    Its bounded head is revisited independently of the rotating cursor so a
+    late input with short remaining validity does not wait for a full wrap.
     The UUID lane revisits retries, lease releases and late commits on wrap.
     Every page is physically limited *before* due/source checks and ranking.
     Alternating preference reserves progress for both lanes. The caller must
@@ -178,6 +198,11 @@ def bounded_claim_page(
         + "ORDER BY ((snapshot->>'expires_at_ms')::bigint),signal_id LIMIT %s",
         (source, environment, now, *((expiry, live_id) if live_after else ()), size),
     ).fetchall()
+    head = (
+        _live_head(conn, source=source, environment=environment, now=now, size=size)
+        if live_after
+        else live
+    )
     # If the projection is unavailable, scan canonical identities with the same
     # physical bound, filtering completed tasks only in the final lease query.
     relation = "v2_strategy_ready" if mode == "READY" else "v2_strategy_tasks"
@@ -200,17 +225,23 @@ def bounded_claim_page(
             *key,
         ),
     )
-    live_ids = [row[0] for row in live]
+    rotating_ids = [row[0] for row in live]
+    head_ids = [row[0] for row in head]
+    live_ids = list(dict.fromkeys(rotating_ids + head_ids))
     history_ids = [row[0] for row in history]
     return {
         "signal_ids": list(dict.fromkeys(live_ids + history_ids)),
         "preferred_ids": history_ids if prefer_history else live_ids,
         "prefer_history": prefer_history,
         "live_ids": live_ids,
+        "live_head_ids": head_ids,
+        "live_rotating_ids": rotating_ids,
         "history_ids": history_ids,
         "live_positions": {str(row[0]): (row[1], row[0]) for row in live},
         "live_tail": next_live,
         "live_checkpoint": (expiry, live_id) if live_after else (None, None),
-        "live_scanned": len(live),
+        "live_scanned": len(live_ids),
+        "live_head_scanned": len(head),
+        "live_rotating_scanned": len(live),
         "history_scanned": len(history),
     }

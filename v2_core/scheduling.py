@@ -958,7 +958,9 @@ class StrategyScheduler:
                     now,
                     now,
                     list(self.priority_events),
-                    100 if bounded_hot_discovery else limit,
+                    # The cursor covers both bounded physical pages. Do not
+                    # truncate the union after advancing its rotating page.
+                    len(live_page) if bounded_hot_discovery else limit,
                 ),
             )
             if paged:
@@ -1110,6 +1112,20 @@ class StrategyScheduler:
                         "THEN 0 ELSE 1 END,"
                     )
                     lane_args += (claim_page["live_ids"],)
+                    # Preserve first-attempt priority and historical recovery,
+                    # then give both live lanes a share. A hot prefix cannot
+                    # starve the rotating tail, nor can tail retries hide late
+                    # first attempts committed behind the cursor. The persisted
+                    # preference also alternates single-attempt disposable jobs.
+                    live_lane = (
+                        "live_head_ids"
+                        if (len(results) + int(claim_page["prefer_history"])) % 2 == 0
+                        else "live_rotating_ids"
+                    )
+                    lane_order += (
+                        "CASE WHEN t.signal_id=ANY(%s::uuid[]) THEN 0 ELSE 1 END,"
+                    )
+                    lane_args += (claim_page[live_lane],)
                 row = conn.execute(
                     f"""WITH {ready_cte} due AS (
                     SELECT t.signal_id{physical_column} FROM {task_source}
