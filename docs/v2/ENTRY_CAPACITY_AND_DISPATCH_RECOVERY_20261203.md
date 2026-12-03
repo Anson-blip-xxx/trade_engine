@@ -723,3 +723,28 @@ Ruff、JS语法检查及diff check通过。上线前签名只读4仓/4个条件�
 挂单空；精确当前策略未决OPEN为空。root签名检查首次因sudo进程peer身份不符
 安全失败，随后用ubuntu进程及受保护systemd凭据正常读取，无任何交易请求。
 补充大批/有界刷新回归57 passed/105.85s，`/tmp/v2-data-qa.nOf11w`，数据库已回收。
+
+### c9fc147 首次下午发布与线上观测
+
+提交已推feature/v2-architecture，发布包signal-capacity-c9fc147-20261203。
+新增看板只读视图/窄列权限事务成功；market policy3→4 CAS只合并32/8/100，
+shared2400/market900与admission120/marketreserve450均未改。市场PID481302、
+看板PID481303均NRestarts0。控制器同配置gen27→28 DRAINING，确认未决OPEN空、
+旧PID/cgroup消失后切换，新PID484792；CURRENT后gen29 ACTIVE，正常路由请求
+epoch49，经过恢复检查后实际ACTIVE/blockers=[]。四个原仓/保护订单身份数量
+与发布前一致。PG/cache/CH/nginx未重启。只读inventory的EXISTING_POSITION/
+CONDITIONAL_ORDERS是恢复检查提示，不表示控制器实际路由处于BLOCKED。
+
+新版overview本机HTTP200/131–145ms，REGISTERED_DEPLOYMENT/causal-trend-v1；
+signal-funnel HTTP200/76ms且BOUNDED_SAMPLE。误访问/api/funnel返回HTTP错误，
+改为实际/api/signal-funnel后正常，非服务503。
+市场固定16:47:07–16:50:07跨控制器交接窗：36批1152 CURRENT结果，383.96/min，
+比旧窗口约301/min提升27%，无RETRY/配额blocked/重启。19个528目录快照新鲜数
+192–528、中位352；不能声称全目录持续90秒新鲜。collection中位2907ms、
+publication1568.5ms，8并发未带来线性翻倍，串行阶段仍占时间。
+
+新增观测漏项：实际S3批量已可超过100，旧日志processed仍截100且丢弃>100
+metric；已补source=s3上限200、其它仍100，详细wait/failure仍保留有界截断标记。
+此补丁只改诊断计数，不改执行。首次纯测旧断言s3/101无效不再适用，改为
+s3/201无效并保留quant、TV/101无效，251 passed/4 PG skipped/3 PG deselected。
+PG安全路径已在前述537项覆盖，此纯测不重复冒充PG验收。

@@ -412,10 +412,12 @@ def test_batch_metrics_reject_invalid_values_without_leaking_payload(capsys, val
     assert json.loads(capsys.readouterr().out)["metrics"] == {}
 
 
-@pytest.mark.parametrize("count", [101, 1.0])
-def test_batch_metrics_processed_requires_bounded_integer(capsys, count):
+@pytest.mark.parametrize(
+    "source,count", [("s3", 201), ("s3", 1.0), ("quant", 101), ("tv_bridge", 101)]
+)
+def test_batch_metrics_processed_requires_bounded_integer(capsys, source, count):
     runtime._batch_diagnostic(
-        {"metrics": {"processed": count, "elapsed_ms": 3600000}}, "s3"
+        {"metrics": {"processed": count, "elapsed_ms": 3600000}}, source
     )
     assert json.loads(capsys.readouterr().out)["metrics"] == {"elapsed_ms": 3600000}
 

@@ -849,6 +849,30 @@ def test_job_configuration_requires_exact_fixed_types(change):
 SOURCE_BATCHES = (("quant", 20, 6000), ("tv_bridge", 16, 4000), ("s3", 64, 12000))
 
 
+@pytest.mark.parametrize(
+    "source,count,bound",
+    [
+        ("s3", 200, 200),
+        ("s3", 201, 200),
+        ("quant", 200, 100),
+        ("tv_bridge", 200, 100),
+        ("s3", 100, 200),
+    ],
+)
+def test_batch_diagnostic_source_count_bound(capsys, source, count, bound):
+    result = {
+        "status": "COMPLETED",
+        "signals": {str(n): "DEFERRED" for n in range(count)},
+        "metrics": {"processed": count},
+        "diagnostics": {},
+    }
+    module._batch_diagnostic(result, source)
+    row = json.loads(capsys.readouterr().out)
+    assert row["processed"] == min(count, bound)
+    assert row["metrics"].get("processed") == (count if count <= bound else None)
+    assert row["truncated"] is (count > bound)
+
+
 @pytest.mark.parametrize("prefix", ["QUANT", "TV", "ENTRY"])
 def test_only_explicit_s3_batch_can_exceed_100(monkeypatch, prefix):
     with pytest.raises(ValueError, match="TYPED_ENTRY_BATCH_CONFIG_INVALID"):

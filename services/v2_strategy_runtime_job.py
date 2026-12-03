@@ -441,6 +441,7 @@ def _batch_diagnostic(result, source):
             failures[(stage, code)] += 1
         signals = result.get("signals")
         status = result.get("status")
+        processed_bound = 200 if type(source) is str and source == "s3" else 100
         payload = {
             "component": "typed-entry-batch",
             "source": source
@@ -449,8 +450,13 @@ def _batch_diagnostic(result, source):
             "status": status
             if type(status) is str and status in {"COMPLETED", "BLOCKED", "BUSY"}
             else "UNKNOWN",
-            "processed": min(100, len(signals)) if type(signals) is dict else 0,
-            "metrics": _bounded_metrics(result.get("metrics"), _BATCH_METRIC_BOUNDS),
+            "processed": min(processed_bound, len(signals))
+            if type(signals) is dict
+            else 0,
+            "metrics": _bounded_metrics(
+                result.get("metrics"),
+                {**_BATCH_METRIC_BOUNDS, "processed": processed_bound},
+            ),
             "queue_paths": {
                 key: value if type(value) is str and value in allowed else "UNKNOWN"
                 for key, allowed in (
@@ -491,7 +497,8 @@ def _batch_diagnostic(result, source):
                 {"stage": stage, "reason": reason, "count": count}
                 for (stage, reason), count in sorted(failures.items())
             ],
-            "truncated": truncated or (type(signals) is dict and len(signals) > 100),
+            "truncated": truncated
+            or (type(signals) is dict and len(signals) > processed_bound),
         }
         print(json.dumps(payload, separators=(",", ":")), flush=True)
     except Exception:  # noqa: BLE001,S110 - neither malformed diagnostics nor stdout may stop dispatch
