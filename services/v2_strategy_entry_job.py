@@ -233,6 +233,7 @@ def run_entry_work(
     stop_on_prepared=False,
     market_retry_every=0,
     history_recovery_every=5,
+    rank_market_retry=False,
 ):
     """Paged cold discovery then hot consumption; no global historical sweep.
 
@@ -258,6 +259,7 @@ def run_entry_work(
         or not callable(store_factory)
         or type(deployment_window) is not bool
         or type(stop_on_prepared) is not bool
+        or type(rank_market_retry) is not bool
         or (
             candidate_producer is not None
             and not callable(getattr(candidate_producer, "prepare", None))
@@ -354,6 +356,7 @@ def run_entry_work(
             # Indexed live sets survive late commits behind either seek
             # cursor. They are hints only; canonical claim/fences remain final.
             queue.live_task_hints = True
+            queue.rank_market_retry = rank_market_retry and source == "quant"
             # Explicit typed-runtime subscription; generic callers retain their
             # original discovery/recovery contract. Hot discovery already uses
             # the stricter current expiry boundary, so is unchanged.

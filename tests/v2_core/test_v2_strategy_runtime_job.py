@@ -918,6 +918,56 @@ def source_port_config(monkeypatch, values):
     return module.typed_entry_ports_for(binding.tenant_id, target, values).job_args[0]
 
 
+@pytest.mark.parametrize(
+    "value,expected", [(None, False), ("false", False), ("true", True)]
+)
+def test_quant_market_retry_rank_requires_explicit_opt_in(monkeypatch, value, expected):
+    values = {} if value is None else {"V2_TYPED_QUANT_MARKET_RETRY_RANK": value}
+    config = source_port_config(monkeypatch, values)
+    assert config.quant_market_retry_rank is expected
+    assert config.quant_retry_every == 5
+    assert config.s3_history_recovery_every == 5
+    assert pickle.loads(pickle.dumps(config)) == config
+
+
+@pytest.mark.parametrize("value", [True, 1, "TRUE", "1", "", None])
+def test_quant_market_retry_rank_rejects_ambiguous_environment(monkeypatch, value):
+    monkeypatch.setattr(managed, "scope_for", forbidden)
+    with pytest.raises(
+        ValueError, match="TYPED_STRATEGY_EXPLICIT_TESTNET_MODE_REQUIRED"
+    ):
+        module.typed_entry_ports_for(
+            str(uuid4()), {}, {"V2_TYPED_QUANT_MARKET_RETRY_RANK": value}
+        )
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true"])
+def test_quant_market_retry_rank_config_requires_boolean(value):
+    with pytest.raises(ValueError, match="TYPED_STRATEGY_JOB_CONFIG_REQUIRED"):
+        replace(configuration(), quant_market_retry_rank=value)
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("HEAD_ORDERED", "HEAD_ORDERED"),
+        ("MARKET_RETRY_RANK_UNAVAILABLE", "MARKET_RETRY_RANK_UNAVAILABLE"),
+        ("untrusted detail", "UNKNOWN"),
+    ],
+)
+def test_rank_diagnostic_exposes_only_fixed_flags(capsys, value, expected):
+    module._batch_diagnostic(
+        {
+            "status": "COMPLETED",
+            "signals": {},
+            "diagnostics": {"market_retry_rank_status": value},
+        },
+        "quant",
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["queue_paths"] == {"market_retry_rank_status": expected}
+
+
 def test_source_batch_configuration_is_complete_immutable_and_spawn_safe(monkeypatch):
     values = {
         "V2_TYPED_QUANT_BATCH_LIMIT": "20",
@@ -1041,6 +1091,7 @@ def test_runtime_source_batch_only_changes_consumption_bounds(
         value.config,
         source_batches=SOURCE_BATCHES if configured else (),
         s3_history_recovery_every=10,
+        quant_market_retry_rank=configured,
     )
     calls = {}
 
@@ -1069,6 +1120,7 @@ def test_runtime_source_batch_only_changes_consumption_bounds(
     )
     assert (work["limit"], work["budget_ms"]) == expected
     assert work["source"] == source
+    assert work["rank_market_retry"] is (configured and source == "quant")
     assert (
         work["history_recovery_every"] == value.config.s3_history_recovery_every
         if source == "s3"

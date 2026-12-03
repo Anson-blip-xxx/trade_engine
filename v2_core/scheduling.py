@@ -1227,6 +1227,10 @@ class StrategyScheduler:
                                 advance_live=False,
                                 include_hints=getattr(self, "live_task_hints", False)
                                 is True,
+                                rank_market_retry=getattr(
+                                    self, "rank_market_retry", False
+                                )
+                                is True,
                             )
                         diagnostics["hot_discovery_scanned"] += scanned
                         claim_page = refreshed_page
@@ -1265,12 +1269,18 @@ class StrategyScheduler:
                         advance_live=False,
                         live_scan_after=live_scan_after,
                         include_hints=getattr(self, "live_task_hints", False) is True,
+                        rank_market_retry=getattr(self, "rank_market_retry", False)
+                        is True,
                     )
                     claim_page_reads += 1
                 if claim_page is not None:
                     diagnostics["live_hint_status"] = claim_page.get(
                         "live_hint_status", "DISABLED"
                     )
+                    if getattr(self, "rank_market_retry", False) is True:
+                        diagnostics["market_retry_rank_status"] = claim_page.get(
+                            "market_retry_rank_status", "DISABLED"
+                        )
                     diagnostics["claim_window"] = {
                         key: claim_page[key]
                         for key in ("live_scanned", "history_scanned")
@@ -1360,9 +1370,9 @@ class StrategyScheduler:
                         )
                         indexed_retries = claim_page.get("live_market_retry_ids", [])
                         if indexed_retries:
-                            # The index orders same-expiry retries by their
-                            # oldest due time. Preserve that order instead of
-                            # re-sorting them by UUID/head and starving peers.
+                            # Preserve the bounded hint order: oldest due by
+                            # default, optionally current head timestamps for
+                            # quant. Neither order grants claim eligibility.
                             lane_order += "COALESCE(array_position(%s::uuid[],t.signal_id),2147483647),"
                             lane_args += (indexed_retries,)
                     lane_order += (

@@ -100,7 +100,9 @@ def _status(row):
     return "READY"
 
 
-def live_task_hints_page(conn, *, consumer, source, environment, now, size=100):
+def live_task_hints_page(
+    conn, *, consumer, source, environment, now, size=100, rank_market_retry=False
+):
     """Read <=100 keys per lane inside a savepoint; errors preserve fallback.
 
     An empty fallback is explicitly unavailable, NEVER evidence of no backlog.
@@ -116,6 +118,7 @@ def live_task_hints_page(conn, *, consumer, source, environment, now, size=100):
         or not 0 <= now < 2**63
         or type(size) is not int
         or not 1 <= size <= 100
+        or type(rank_market_retry) is not bool
     ):
         raise ValueError("LIVE_TASK_HINTS_BOUNDS_REQUIRED")
     empty = {"first_ids": [], "market_retry_ids": []}
@@ -138,11 +141,24 @@ def live_task_hints_page(conn, *, consumer, source, environment, now, size=100):
             )
             first = conn.execute(FIRST_SQL, args).fetchall()
             retry = conn.execute(MARKET_RETRY_SQL, args).fetchall()
-        return {
+        result = {
             "first_ids": [row[0] for row in first],
             "market_retry_ids": [row[0] for row in retry],
             "status": status,
         }
+        if rank_market_retry:
+            from v2_core.market_retry_rank import rank_market_retries
+
+            result["market_retry_ids"], result["market_retry_rank_status"] = (
+                rank_market_retries(
+                    conn,
+                    result["market_retry_ids"],
+                    source=source,
+                    environment=environment,
+                    now=now,
+                )
+            )
+        return result
     except Error:
         # A nested transaction rolls back errors without poisoning the caller's
         # original canonical fallback. Do not hide this as healthy zero demand.

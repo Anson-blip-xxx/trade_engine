@@ -51,6 +51,7 @@ class StrategyJobConfig:
     dispatch_busy_budget_ms: int = 0
     dispatch_busy_retry_ms: int = 100
     certified_market_cache: bool = False
+    quant_market_retry_rank: bool = False
 
     def __post_init__(self):
         if (
@@ -58,6 +59,7 @@ class StrategyJobConfig:
             or self.entry.specs != (SPEC,)
             or type(self.entries_enabled) is not bool
             or type(self.certified_market_cache) is not bool
+            or type(self.quant_market_retry_rank) is not bool
             or type(self.selected_leverage) is not int
             or self.selected_leverage not in {2, 3, 5}
             or type(self.scan_limit) is not int
@@ -105,6 +107,7 @@ def typed_entry_ports_for(tenant, target, values):
     leverage = values.get("V2_TYPED_LEVERAGE", "2")
     instance = values.get("V2_TYPED_INSTANCE", "causal-trend-v1")
     certified_cache = values.get("V2_TYPED_CERTIFIED_MARKET_CACHE", "false")
+    retry_rank = values.get("V2_TYPED_QUANT_MARKET_RETRY_RANK", "false")
     strategy_identifier(instance)
     if (
         values.get("V2_ENVIRONMENT", "SANDBOX") != "SANDBOX"
@@ -112,6 +115,8 @@ def typed_entry_ports_for(tenant, target, values):
         or leverage not in {"2", "3", "5"}
         or type(certified_cache) is not str
         or certified_cache not in {"true", "false"}
+        or type(retry_rank) is not str
+        or retry_rank not in {"true", "false"}
     ):
         raise ValueError("TYPED_STRATEGY_EXPLICIT_TESTNET_MODE_REQUIRED")
 
@@ -192,6 +197,7 @@ def typed_entry_ports_for(tenant, target, values):
             "V2_TYPED_DISPATCH_BUSY_RETRY_MS", 100, 50, 500
         ),
         certified_market_cache=certified_cache == "true",
+        quant_market_retry_rank=retry_rank == "true",
     )
     return EntryPorts(
         binding, typed_runtime_job, (config,), ("quant", "tv_bridge", "s3")
@@ -500,6 +506,15 @@ def _batch_diagnostic(result, source):
                             "DISABLED",
                             "FALLBACK_RECENT_INDEX_UNAVAILABLE",
                             "FALLBACK_RECENT_READ_UNAVAILABLE",
+                        },
+                    ),
+                    (
+                        "market_retry_rank_status",
+                        {
+                            "HEAD_ORDERED",
+                            "EMPTY",
+                            "DISABLED",
+                            "MARKET_RETRY_RANK_UNAVAILABLE",
                         },
                     ),
                 )
@@ -1061,6 +1076,7 @@ def _run_connected_typed_runtime_job(stop, config, source, metrics, connect):
                 history_recovery_every=(
                     config.s3_history_recovery_every if source == "s3" else 5
                 ),
+                rank_market_retry=config.quant_market_retry_rank and source == "quant",
                 maintenance=SignalMaintenance(
                     connect,
                     binding=binding,

@@ -291,6 +291,7 @@ def bounded_claim_page(
     advance_live=True,
     live_scan_after=None,
     include_hints=False,
+    rank_market_retry=False,
 ):
     """Two independent seek windows; cursors are hints, never task authority.
 
@@ -312,6 +313,7 @@ def bounded_claim_page(
         or now < 0
         or type(advance_live) is not bool
         or type(include_hints) is not bool
+        or type(rank_market_retry) is not bool
         or (
             live_scan_after is not None
             and (
@@ -420,6 +422,7 @@ def bounded_claim_page(
             environment=environment,
             now=now,
             size=min(size, 100),
+            rank_market_retry=rank_market_retry,
         )
     live_ids = list(
         dict.fromkeys(
@@ -437,6 +440,15 @@ def bounded_claim_page(
         "live_first_ids": hints["first_ids"],
         "live_market_retry_ids": hints["market_retry_ids"],
         "live_hint_status": hints["status"],
+        **(
+            {
+                "market_retry_rank_status": hints.get(
+                    "market_retry_rank_status", "DISABLED"
+                )
+            }
+            if rank_market_retry
+            else {}
+        ),
         "history_ids": history_ids,
         "live_positions": {str(row[0]): (row[1], row[0]) for row in live},
         "live_tail": next_live,

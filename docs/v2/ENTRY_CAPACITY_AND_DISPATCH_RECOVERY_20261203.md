@@ -930,3 +930,56 @@ worker未成功join或socket清理失败禁止下一cycle并交由systemd回收�
 独立事务/会话重置、cycle结束后后端消失、下一cycle新PID、原独占锁不释放、
 HostBudget原子限额及管理额度保留。临时数据库已清理。QA在18:48:41–18:49:08
 默认优先级运行，与只读quant观察重叠，必须保留这一负载混杂因素。
+
+18:45–19:00固定528条quant完整窗口及20秒尾部结束：528/528原TTL内首试，
+仅418/528（79.17%）证明数据阶段及时通过，110条未证明通过；与上一窗口421/528
+相比没有可见改善，不宣称已根治。最终stale124条包含14条曾通过后又stale，
+ever-stale266、stale→通过152；首试观测延迟上界中位411.057秒、P95 791.289秒、
+最大811.720秒。110条未通过中72条仅试1次，窗口结束时最早待重试已拖295.79秒。
+48次采样无截断/读失败/进程路由变化，证书始终528；新鲜头覆盖160–408个。
+观察原始证据临时保留于`/tmp/v2-market-acceptance.p0Lp5c/quant_1845_final.json`、
+`quant_1845_observations.jsonl`、`quant_1845_all_ids.json`；19:01:28补取终态单独
+标记为窗后读数，不能当作TTL内证据。后续观察器直接保存逐ID证据，避免仅汇总
+无法定位个别UNKNOWN的缺陷。
+
+用户已确认TradingView订阅到期；11月28日后无新webhook与此一致。不伪造TV
+输入，也不要求TV恢复才允许内部s3/quant运行。该外部输入缺失不是内部延迟的
+免责理由。
+
+0835928已19:00:42左右仅发布行情进程：
+`/opt/trade-engine-v2/releases/cycle-pg-0835928-20261203`，market PID1041760，
+实际cwd和进程环境`V2_MARKET_PG_CYCLE_REUSE=true`已核验。controller仍934669，
+strategy generation35、route epoch52 ACTIVE、config_digest和40条quant配额均
+不变。未重启数据库、执行或持仓管理。部署前自然s3 TREND_DOWN SPK信号
+20b33471-426a-5d4a-be7e-636859bb649a在18:46:03收到，18:46:07创建intent，
+18:46:20 OPEN FILLED；因此这是a92版本的真实新开仓，不是083的验收证据。
+19:00:56签名GET确认RESOLV/SHELL/SPK/USUAL四持仓和各自原生条件止损，
+普通挂单为空；只读库存报告的EXISTING_POSITION_REQUIRES_RECOVERY词汇不能
+被误当作当前执行路由堵塞。
+
+19:03:57三分钟行情吞吐373.33更新/min、publication中位1464ms，部署前对应
+320/min和2082ms；这是早期观察，并非受控负载或最终容量验收。正在固定19:04
+S3和19:15完整quant新窗口。19:01另发现后台派生结算查询接近30秒、重复执行，
+其资源争抢与信号调度需独立验证；不能只增加消费者配额掩盖共享数据库负担。
+
+19:04–19:07固定S3到达997条（332.3/min），跟踪原TTL至19:09：997条均证明及时
+首试，无确定迟到/未试/首试UNKNOWN；621条数据阶段通过、375条EVENT_END及时
+IGNORED，另1条STRATEGY_FACTS_COLLECTION_STALE（账户事实，非行情归档）。
+无CANDLE_ARCHIVE_STALE、分页截断、读失败、进程或路由变化。首试观测上界
+P50 14.403秒、P95 30.074秒、最大44.651秒。END占37.6%，仍不能把其与旧窗口
+343.33/min直接视为相同有效计算负载。观察器stdout全量JSON遭工具截断，缺失
+字段不得补造；后续观察器增加独立QA工件输出，仅摘要进入工具输出。
+
+待下一次controller灰度的重试排序功能显式默认关闭：
+`V2_TYPED_QUANT_MARKET_RETRY_RANK=true`只作用于quant SANDBOX。原物理LIMIT100
+最早到期重试页保持不变，对该页各UUID查原信号PK和对应行情头PK，仅将有效
+非未来CURRENT头按新旧排序，同头保持原次序；不删除成员，不赋予行情新鲜或
+交易许可。原TTL、due/lease/completion/账户范围及最终严格行情校验不变，原
+40条批次21首试/11重试/8历史份额不变。新排序查询失败、缺表/列、锁超时或
+100ms语句超时均回滚独立savepoint、保留完整旧顺序和外层事务，不阻断主流程。
+新32项隔离PG测试通过（12.32秒，`/tmp/v2-data-qa.BEmeMG`，临时DB已删除）；
+10000行基准实际EXPLAIN ANALYZE证明两表均PK Index Scan，每次≤100 probes、
+每probe≤1行。真实scheduler保留份额且按重试提示领取高UUID新行情任务。
+此前广覆盖349项通过，10项新fixture因企图UPDATE不可变信号失败；已改为直接
+INSERT最终信号，未禁用trigger，修正后上述32项全过，不把首次失败算通过。
+ruff/format/compileall/diff检查通过。此时尚未部署，不污染19:15 pool-only窗口。
