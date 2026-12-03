@@ -1,0 +1,12 @@
+[Unit]
+Description=Restore bounded archive-backed cache certificates outside the trading loop
+
+[Timer]
+OnBootSec=30
+OnUnitInactiveSec=15
+AccuracySec=1
+Persistent=false
+Unit=trade-v2-candle-certifier.service
+
+[Install]
+WantedBy=timers.target

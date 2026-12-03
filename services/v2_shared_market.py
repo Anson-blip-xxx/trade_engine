@@ -128,7 +128,15 @@ class IncrementalArchive:
 
 
 class IncrementalCandles:
-    def __init__(self, transport, cache, archive, *, feature_version=PRICE_VERSION):
+    def __init__(
+        self,
+        transport,
+        cache,
+        archive,
+        *,
+        feature_version=PRICE_VERSION,
+        certificates=None,
+    ):
         # The HTTP host, archive partition and cache namespace must describe
         # the same market. Never relabel LIVE observations as Testnet candles.
         if (
@@ -147,6 +155,21 @@ class IncrementalCandles:
         self.transport, self.cache, self.archive = transport, cache, archive
         self.environment = transport.environment
         self.feature_version = feature_version
+        if certificates is not None and self.environment != "SANDBOX":
+            raise ValueError("CANDLE_CERTIFICATE_TESTNET_ONLY")
+        self.certificates = certificates
+        self._certificate_cycle_disabled = False
+
+    @property
+    def certificate_cycle_enabled(self):
+        return self.certificates is not None and not self._certificate_cycle_disabled
+
+    def begin_certificate_cycle(self):
+        """Only the synchronous owner begins a new bounded collector cycle."""
+        self._certificate_cycle_disabled = False
+
+    def disable_certificate_cycle(self):
+        self._certificate_cycle_disabled = True
 
     def frame(self, target, observed):
         prepared = self.prepare(target, observed)
@@ -154,6 +177,9 @@ class IncrementalCandles:
         return self.cache_prepared(prepared)
 
     def prepare(self, target, observed):
+        # A standalone prepare/frame call is a one-symbol cycle. The hub uses
+        # plan_read/finish_read directly and resets once for the entire batch.
+        self.begin_certificate_cycle()
         planned = self.plan_read(target, observed)
         return self.finish_read(planned, self.fetch_read(planned))
 
@@ -162,7 +188,27 @@ class IncrementalCandles:
         symbol(target)
         milliseconds(observed)
         key = f"v2:incremental:{self.environment}:{target}"
-        encoded = self.cache.hget(key, "payload")
+        prior_proof = None
+        if not self.certificate_cycle_enabled:
+            encoded = self.cache.hget(key, "payload")
+        else:
+            try:
+                version, _fingerprint, encoded = self.cache.hmget(
+                    key, ("version", "digest", "payload")
+                )
+                proof_version, proof_payload = version, encoded
+                if type(version) is bytes and len(version) <= 16:
+                    proof_version = version.decode("ascii", errors="strict")
+                if type(encoded) is bytes and len(encoded) <= 4 * 1024 * 1024:
+                    proof_payload = encoded.decode("utf-8", errors="strict")
+                # Hash and complete prior facts must already be certified by
+                # PG. Redis's own digest cannot certify archival provenance.
+                prior_proof = self.certificates.verify_prior(
+                    target, version=proof_version, payload=proof_payload
+                )
+            except Exception:  # noqa: BLE001 - auxiliary proof failure keeps the original collector path
+                self.disable_certificate_cycle()
+                encoded = self.cache.hget(key, "payload")
         prior = json.loads(encoded) if encoded else None
         if prior is not None and (
             prior.get("environment") != self.environment
@@ -181,7 +227,13 @@ class IncrementalCandles:
             if bars
             else observed - 86400000
         )
-        return {"target": target, "observed": observed, "bars": bars, "start": start}
+        return {
+            "target": target,
+            "observed": observed,
+            "bars": bars,
+            "start": start,
+            "archived_prior": prior_proof,
+        }
 
     def fetch_read(self, planned):
         """Independent bounded HTTP GET; the original atomic host budget applies."""
@@ -245,7 +297,40 @@ class IncrementalCandles:
             "new": new,
             "combined": combined,
             "frame": frame,
+            "archived_prior": planned.get("archived_prior"),
         }
+
+    def certificate_after_archive(self, prepared):
+        """Called only after this batch's original archive confirmation.
+
+        Missing bootstrap evidence never certifies a cache by itself. This
+        optional acceleration cannot prevent normal archive/S3 publication.
+        """
+        prior = prepared.get("archived_prior")
+        if not self.certificate_cycle_enabled or prior is None:
+            return None
+        try:
+            return self.certificates.extend(
+                prior,
+                confirmed_new=prepared["new"],
+                # finish_read already checked every row, and prior archive
+                # provenance is independently authenticated. Keep the exact
+                # canonical wire format without rewalking 1440 dictionaries.
+                payload=json.dumps(
+                    {
+                        "environment": self.environment,
+                        "symbol": prepared["target"],
+                        "bars": prepared["combined"],
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ),
+                observed_at_ms=prepared["observed"],
+                frame_id=prepared["frame"]["frame_id"],
+            )
+        except Exception:  # noqa: BLE001 - no proof means original archive read, never forged permission
+            return None
 
     def cache_prepared(self, prepared):
         target, observed, combined = (
@@ -351,6 +436,7 @@ class SharedMarketHub:
         priority_environment=None,
         collect_workers=1,
         stop_requested=None,
+        candle_certificates=None,
     ):
         environment = getattr(transport, "environment", None)
         priority_environment = (
@@ -385,8 +471,13 @@ class SharedMarketHub:
         self.stop_requested = stop_requested or (lambda: False)
         self.catalog = Catalog(connect, self.environment, clock_ms)
         self.candles = IncrementalCandles(
-            transport, cache, archive, feature_version=feature_version
+            transport,
+            cache,
+            archive,
+            feature_version=feature_version,
+            certificates=candle_certificates,
         )
+        self.candle_certificates = candle_certificates
         self.context = RedisMarketContext(cache, environment=self.environment)
         self.publisher = (
             ProducerPublisher(
@@ -421,12 +512,16 @@ class SharedMarketHub:
         self.movers = []
         self.ticker_prices = {}
 
-    def _head(self, target, observed, status, reason, frame_id=None):
+    def _head(self, target, observed, status, reason, frame_id=None, certificate=None):
         with self.connect() as c:
             c.execute(
-                "INSERT INTO v2_market_symbol_heads VALUES(%s,%s,%s,%s,%s,%s,%s) "
+                "INSERT INTO v2_market_symbol_heads "
+                "(environment,symbol,observed_at_ms,attempted_at_ms,status,reason,frame_id) "
+                "VALUES(%s,%s,%s,%s,%s,%s,%s) "
                 "ON CONFLICT(environment,symbol) DO UPDATE SET observed_at_ms=greatest(v2_market_symbol_heads.observed_at_ms,EXCLUDED.observed_at_ms),"
-                "attempted_at_ms=EXCLUDED.attempted_at_ms,status=EXCLUDED.status,reason=EXCLUDED.reason,frame_id=EXCLUDED.frame_id",
+                "attempted_at_ms=EXCLUDED.attempted_at_ms,status=EXCLUDED.status,reason=EXCLUDED.reason,frame_id=EXCLUDED.frame_id "
+                "WHERE EXCLUDED.status='RETRY' OR "
+                "EXCLUDED.observed_at_ms>=v2_market_symbol_heads.observed_at_ms",
                 (
                     self.environment,
                     target,
@@ -437,6 +532,29 @@ class SharedMarketHub:
                     frame_id,
                 ),
             )
+            if certificate is not None and self.candles.certificate_cycle_enabled:
+                try:
+                    # Failure of the acceleration layer must not roll back the
+                    # original head. A reader independently joins this exact
+                    # head; absent/mismatched proof always falls back to CH.
+                    with c.transaction():
+                        previous = c.execute(
+                            "SELECT current_setting('statement_timeout'),"
+                            "current_setting('lock_timeout')"
+                        ).fetchone()
+                        c.execute("SET LOCAL statement_timeout='200ms'")
+                        c.execute("SET LOCAL lock_timeout='100ms'")
+                        self.candle_certificates.write(c, certificate)
+                        # Successful RELEASE would retain SET LOCAL changes.
+                        # Restore exact prior values before leaving the scope;
+                        # failure automatically restores them via savepoint.
+                        c.execute(
+                            "SELECT set_config('statement_timeout',%s,true),"
+                            "set_config('lock_timeout',%s,true)",
+                            previous,
+                        )
+                except Exception:  # noqa: BLE001 - isolate proof writes and their outage budget
+                    self.candles.disable_certificate_cycle()
 
     def _priorities(self, now):
         with self.connect() as c:
@@ -512,6 +630,7 @@ class SharedMarketHub:
                 "results": [],
                 "collect_workers": self.collect_workers,
             }
+        self.candles.begin_certificate_cycle()
         policy = MarketPolicy.read(self.connect, self.environment)
         quant_policy = None
         quant_policy_error = None
@@ -669,7 +788,22 @@ class SharedMarketHub:
                     or result["market_status"] != "PROJECTED"
                 ):
                     raise ValueError("MARKET_PROJECTION_UNCONFIRMED")
-                self._head(target, observed, "CURRENT", "OK", frame["frame_id"])
+                certificate = (
+                    self.candles.certificate_after_archive(item)
+                    if self.candle_certificates is not None
+                    else None
+                )
+                if certificate is None:
+                    self._head(target, observed, "CURRENT", "OK", frame["frame_id"])
+                else:
+                    self._head(
+                        target,
+                        observed,
+                        "CURRENT",
+                        "OK",
+                        frame["frame_id"],
+                        certificate,
+                    )
                 heads[target] = {"observed": observed, "attempted": self.clock()}
                 measured = {"symbol": target, "status": "CURRENT"}
                 if quant_policy is not None and quant_policy.mode != "OFF":

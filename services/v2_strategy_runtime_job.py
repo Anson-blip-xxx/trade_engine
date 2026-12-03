@@ -24,7 +24,7 @@ from services.v2_strategy_entry_job import (
     run_entry_work,
 )
 from v2_core.account_risk import _lock
-from v2_core.scheduling import typed_candidate_wait
+from v2_core.scheduling import CLAIM_COUNT_FIELDS, typed_candidate_wait
 from v2_core.shared_market import MarketPolicy
 from v2_core.strategy_plan import PLAN_SCHEMA
 from v2_core.strategy_registry import StrategySpec, strategy_identifier
@@ -50,12 +50,14 @@ class StrategyJobConfig:
     s3_history_recovery_every: int = 5
     dispatch_busy_budget_ms: int = 0
     dispatch_busy_retry_ms: int = 100
+    certified_market_cache: bool = False
 
     def __post_init__(self):
         if (
             type(self.entry) is not EntryJobSpec
             or self.entry.specs != (SPEC,)
             or type(self.entries_enabled) is not bool
+            or type(self.certified_market_cache) is not bool
             or type(self.selected_leverage) is not int
             or self.selected_leverage not in {2, 3, 5}
             or type(self.scan_limit) is not int
@@ -102,11 +104,14 @@ def typed_entry_ports_for(tenant, target, values):
     mode = values.get("V2_CONTROLLER_ENABLE_ENTRIES", "false")
     leverage = values.get("V2_TYPED_LEVERAGE", "2")
     instance = values.get("V2_TYPED_INSTANCE", "causal-trend-v1")
+    certified_cache = values.get("V2_TYPED_CERTIFIED_MARKET_CACHE", "false")
     strategy_identifier(instance)
     if (
         values.get("V2_ENVIRONMENT", "SANDBOX") != "SANDBOX"
         or mode not in {"true", "false"}
         or leverage not in {"2", "3", "5"}
+        or type(certified_cache) is not str
+        or certified_cache not in {"true", "false"}
     ):
         raise ValueError("TYPED_STRATEGY_EXPLICIT_TESTNET_MODE_REQUIRED")
 
@@ -186,6 +191,7 @@ def typed_entry_ports_for(tenant, target, values):
         dispatch_busy_retry_ms=bounded_setting(
             "V2_TYPED_DISPATCH_BUSY_RETRY_MS", 100, 50, 500
         ),
+        certified_market_cache=certified_cache == "true",
     )
     return EntryPorts(
         binding, typed_runtime_job, (config,), ("quant", "tv_bridge", "s3")
@@ -316,6 +322,7 @@ _BATCH_METRIC_BOUNDS = {
 _JOB_METRIC_BOUNDS = dict.fromkeys(
     ("elapsed_ms", "maintenance_ms", "scan_ms", "entry_ms", "dispatch_ms"), 3600000
 )
+_JOB_METRIC_BOUNDS.update(certified_hits=1000, certified_fallbacks=1000)
 
 
 def _bounded_metrics(values, bounds):
@@ -500,6 +507,13 @@ def _batch_diagnostic(result, source):
             "truncated": truncated
             or (type(signals) is dict and len(signals) > processed_bound),
         }
+        counts = details.get("claim_counts")
+        if type(counts) is dict:
+            payload["claim_counts"] = {
+                key: value
+                for key in CLAIM_COUNT_FIELDS
+                if type(value := counts.get(key)) is int and 0 <= value <= 1000
+            }
         print(json.dumps(payload, separators=(",", ":")), flush=True)
     except Exception:  # noqa: BLE001,S110 - neither malformed diagnostics nor stdout may stop dispatch
         pass
@@ -598,6 +612,35 @@ def _market_client():
         query_limit=0,
         query_retries=0,
     )
+
+
+class _CertifiedCachePort:
+    """Only one bounded read command is exposed to the candidate reader."""
+
+    def __init__(self):
+        import redis
+        from redis.backoff import NoBackoff
+        from redis.retry import Retry
+
+        self._client = redis.Redis(
+            unix_socket_path="/var/lib/trade-engine-v2/redis.sock",
+            socket_connect_timeout=0.2,
+            socket_timeout=0.2,
+            retry_on_timeout=False,
+            retry=Retry(NoBackoff(), 0),
+        )
+
+    def hmget(self, key, fields):
+        if (
+            type(key) is not str
+            or not key.startswith("v2:incremental:SANDBOX:")
+            or fields != ("version", "digest", "payload")
+        ):
+            raise ValueError("CANDLE_CACHE_READ_SCOPE")
+        return self._client.hmget(key, fields)
+
+    def close(self):
+        self._client.close()
 
 
 def _dispatch_runtime(
@@ -949,8 +992,29 @@ def _run_connected_typed_runtime_job(stop, config, source, metrics, connect):
     }
     private = private_for(binding.tenant_id, target, binding.scope)
     client = _market_client()
+    cache = None
+    reader = None
     try:
         reader = ClosedMarketReader(client, clock_ms=_clock)
+        if config.certified_market_cache:
+            try:
+                from services.v2_strategy_certified_market_reader import (
+                    CertifiedMarketReader,
+                )
+                from v2_core.market_candle_certificates import CandleCertificates
+
+                certificates = CandleCertificates(connect, "SANDBOX")
+                cache = _CertifiedCachePort()
+                reader = CertifiedMarketReader(
+                    reader,
+                    read_head=certificates.read_head,
+                    cache=cache,
+                    clock_ms=_clock,
+                )
+            except Exception:  # noqa: BLE001,S110 - optional acceleration cannot prevent entry/dispatch
+                # Assignment only occurs after complete wrapper construction;
+                # the original archive reader remains usable on any failure.
+                pass
         producer, public = _real_producer(
             connect,
             config=config,
@@ -1027,6 +1091,21 @@ def _run_connected_typed_runtime_job(stop, config, source, metrics, connect):
             return "BLOCKED"
         return "BLOCKED" if maintenance_blocked else result["status"]
     finally:
+        if config.certified_market_cache and reader is not None:
+            try:
+                metrics.update(
+                    _bounded_metrics(
+                        getattr(reader, "counters", None),
+                        {"certified_hits": 1000, "certified_fallbacks": 1000},
+                    )
+                )
+            except Exception:  # noqa: BLE001,S110 - metrics cannot override a dispatch outcome
+                pass
+        if cache is not None:
+            try:
+                cache.close()
+            except Exception:  # noqa: BLE001,S110 - auxiliary cleanup cannot change an order outcome
+                pass
         client.close()
 
 

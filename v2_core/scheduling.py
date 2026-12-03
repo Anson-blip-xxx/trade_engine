@@ -73,6 +73,104 @@ TYPED_NO_SETUP_REASONS = frozenset(
         "STRUCTURE_UNCONFIRMED",
     }
 )
+
+# Fixed, identity-free diagnostics only. These counters never influence claim
+# selection, backoff, receipts, admission or execution authorization.
+CLAIM_COUNT_FIELDS = (
+    "total",
+    "first_live",
+    "first_expired",
+    "retry_live",
+    "retry_expired",
+    "freshness_unknown",
+    "event_end",
+    "event_non_end",
+    "event_unknown",
+    "previous_no_setup",
+    "previous_stale",
+    "previous_none",
+    "previous_other",
+    "previous_unknown",
+)
+_CLAIM_NO_SETUP_CODES = frozenset(
+    f"TYPED_WAIT_NO_SETUP_{reason}" for reason in TYPED_NO_SETUP_REASONS
+)
+
+
+def _claim_wall_ms():
+    """Independent diagnostic clock; never touch the worker/deadline clocks."""
+    try:
+        value = time.time_ns()
+        return value // 1000000 if type(value) is int and value >= 0 else None
+    except Exception:  # noqa: BLE001 - optional observations cannot block work
+        return None
+
+
+def _record_claim_counts(
+    diagnostics, *, attempt, previous_error, snapshot, claim_started_ms, claim_ended_ms
+):
+    """Classify one acquired lease using its original facts and claim interval.
+
+    Snapshot reads/consumption may finish after expiry. Their completion time
+    must not reclassify a timely claim. A deadline crossing the SQL interval,
+    future/malformed facts or a missing read remains explicitly unknown. This
+    is not a global history quota: expired first attempts and retries are
+    separate, and a reserved history lane can also contain live identities.
+    """
+    try:
+        if type(diagnostics) is not dict:
+            return
+        existing = diagnostics.get("claim_counts")
+        existing = existing if type(existing) is dict else {}
+        counts = {
+            key: value if type(value) is int and 0 <= value <= 1000 else 0
+            for key in CLAIM_COUNT_FIELDS
+            for value in (existing.get(key, 0),)
+        }
+        if counts["total"] >= 1000:
+            diagnostics["claim_counts"] = counts
+            return
+        facts = snapshot if type(snapshot) is dict else {}
+        observed, expiry = facts.get("observed_at"), facts.get("expires_at_ms")
+        known_times = all(
+            type(value) is int and 0 <= value <= 2**63 - 1
+            for value in (observed, expiry, claim_started_ms, claim_ended_ms)
+        )
+        freshness = "freshness_unknown"
+        if (
+            type(attempt) is int
+            and attempt >= 1
+            and known_times
+            and observed < expiry
+            and claim_started_ms <= claim_ended_ms
+        ):
+            prefix = "first" if attempt == 1 else "retry"
+            if expiry <= claim_started_ms:
+                freshness = f"{prefix}_expired"
+            elif observed <= claim_started_ms and expiry > claim_ended_ms:
+                freshness = f"{prefix}_live"
+        signal = facts.get("signal")
+        event = "event_unknown"
+        if type(signal) is str and 0 < len(signal) <= 64:
+            event = "event_end" if signal == "EVENT_END" else "event_non_end"
+        previous = "previous_unknown"
+        if previous_error is None:
+            previous = "previous_none"
+        elif type(previous_error) is str and 0 < len(previous_error) <= 128:
+            previous = (
+                "previous_no_setup"
+                if previous_error in _CLAIM_NO_SETUP_CODES
+                else "previous_stale"
+                if previous_error == "CANDLE_ARCHIVE_STALE"
+                else "previous_other"
+            )
+        for key in ("total", freshness, event, previous):
+            counts[key] = min(1000, counts[key] + 1)
+        diagnostics["claim_counts"] = counts
+    except Exception:  # noqa: BLE001,S110 - malformed diagnostics cannot affect trading
+        pass
+
+
 _TYPED_WAIT_REASONS = {
     "NO_SETUP": ("NO_SETUP", TYPED_NO_SETUP_REASONS),
     "POSITION_WAIT": (
@@ -1286,6 +1384,7 @@ class StrategyScheduler:
                         "CASE WHEN t.signal_id=ANY(%s::uuid[]) THEN 0 ELSE 1 END,"
                     )
                     lane_args += (claim_page[live_lane],)
+                claim_started_ms = _claim_wall_ms()
                 row = conn.execute(
                     f"""WITH {ready_cte} due AS (
                     SELECT t.signal_id{physical_column} FROM {task_source}
@@ -1335,6 +1434,7 @@ class StrategyScheduler:
                         consumer,
                     ),
                 ).fetchone()
+                claim_ended_ms = _claim_wall_ms()
                 if bounded_claims:
                     cursor = claim_live_progress(
                         claim_page, signal_id=None if row is None else row[0]
@@ -1543,6 +1643,14 @@ class StrategyScheduler:
                     metrics["context_ms"] += (time.perf_counter() - context_at) * 1000
                 else:
                     metrics["consume_ms"] += (time.perf_counter() - consuming_at) * 1000
+                _record_claim_counts(
+                    diagnostics,
+                    attempt=attempt,
+                    previous_error=previous_error,
+                    snapshot=snapshot,
+                    claim_started_ms=claim_started_ms,
+                    claim_ended_ms=claim_ended_ms,
+                )
             observation = (
                 typed_candidate_wait(outcome)
                 if self.typed_candidate_diagnostics and error is None

@@ -45,6 +45,14 @@ def configured_collect_workers(environ=None):
     return int(value)
 
 
+def configured_certified_candles(environ=None):
+    settings = os.environ if environ is None else environ
+    value = settings.get("V2_MARKET_CERTIFIED_CANDLES", "false")
+    if type(value) is not str or value not in {"true", "false"}:
+        raise ValueError("MARKET_CERTIFIED_CANDLES_MODE_INVALID")
+    return value == "true"
+
+
 def market_connection_factory():
     # Load trusted roots once per hub, not once per symbol/GET. The context is
     # configured before publication and never mutated after workers receive it.
@@ -67,10 +75,18 @@ def create_hub(
     public_shadow=False,
     collect_workers=1,
     stop_requested=None,
+    certified_candles=False,
 ):
     if type(public_shadow) is not bool:
         raise ValueError("MARKET_PUBLIC_SHADOW_MODE_INVALID")
     environment = "LIVE" if public_shadow else "SANDBOX"
+    if type(certified_candles) is not bool or (public_shadow and certified_candles):
+        raise ValueError("MARKET_CERTIFIED_CANDLES_TESTNET_ONLY")
+    certificates = None
+    if certified_candles:
+        from v2_core.market_candle_certificates import CandleCertificates
+
+        certificates = CandleCertificates(connect, environment)
     return SharedMarketHub(
         connect,
         transport=BinancePublicMarket(
@@ -92,6 +108,7 @@ def create_hub(
         priority_environment="SANDBOX",
         collect_workers=collect_workers,
         stop_requested=stop_requested,
+        candle_certificates=certificates,
         quant_research=None
         if public_shadow
         else QuantResearch(
@@ -106,9 +123,12 @@ def create_hub(
 def main(*, public_shadow=False):
     import clickhouse_connect
     import redis
+    from redis.backoff import NoBackoff
+    from redis.retry import Retry
 
     feature_version = configured_feature_version()
     collect_workers = configured_collect_workers()
+    certified_candles = configured_certified_candles()
     if type(public_shadow) is not bool:
         raise ValueError("MARKET_PUBLIC_SHADOW_MODE_INVALID")
     if public_shadow and "V2_MARKET_FEATURE_VERSION" not in os.environ:
@@ -122,6 +142,7 @@ def main(*, public_shadow=False):
         unix_socket_path="/var/lib/trade-engine-v2/redis.sock",
         socket_connect_timeout=3,
         socket_timeout=3,
+        retry=Retry(NoBackoff(), 0),
     )
     archive = clickhouse_connect.get_client(
         host="127.0.0.1",
@@ -147,6 +168,7 @@ def main(*, public_shadow=False):
                 public_shadow=public_shadow,
                 collect_workers=collect_workers,
                 stop_requested=stop.is_set,
+                certified_candles=certified_candles,
             )
             while not stop.is_set():
                 # Loss of this session fences the writer; do not reconnect it.
