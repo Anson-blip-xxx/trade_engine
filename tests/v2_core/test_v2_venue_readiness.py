@@ -247,6 +247,7 @@ def test_guard_permission_failure_survives_settings_gate_and_runner(case):
     assert row[0] == {
         "reason": "EXECUTION_GUARD_PERMISSION_DENIED",
         "submission_sent": False,
+        "pre_submit": {"stage": "SETTINGS", "code": "PRE_SUBMIT_FAILED"},
     }
 
 
@@ -313,7 +314,7 @@ def test_pg_registration_failure_prevents_submission(case, monkeypatch):
 
 
 def test_account_lock_prevents_submission(database, case):
-    _, order, _, _, runner, sent = case
+    data, order, _, _, runner, sent = case
     with database() as conn:
         conn.execute(
             "SELECT pg_advisory_lock(hashtextextended(%s,0))",
@@ -322,6 +323,16 @@ def test_account_lock_prevents_submission(database, case):
         conn.commit()
         assert runner.dispatch(order) == "REJECTED"
     assert not sent
+    with data._connect() as conn:
+        proof = conn.execute(
+            "SELECT evidence FROM v2_order_events WHERE order_id=%s AND status='REJECTED'",
+            (order,),
+        ).fetchone()[0]
+    assert proof == {
+        "reason": "VENUE_READINESS_BLOCKED",
+        "submission_sent": False,
+        "pre_submit": {"stage": "ACCOUNT_LOCK", "code": "ACCOUNT_PROTOCOL_BUSY"},
+    }
 
 
 def test_expiry_after_pg_proof_prevents_submission(case):

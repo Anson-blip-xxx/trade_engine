@@ -234,6 +234,7 @@ class GuardedOpeningSubmit:
         if order["leg"] != "OPEN" or order.get("reduce_only") is not False:
             raise SubmissionNotSent("VENUE_READINESS_BLOCKED")
         with ExitStack() as locks:
+            stage = "ACCOUNT_LOCK"
             try:
                 # Acquiring ownership is pre-submit work. A connection/lock
                 # failure here proves no order was sent; release after submit
@@ -244,8 +245,14 @@ class GuardedOpeningSubmit:
                     )
                 )
                 if not acquired:
-                    raise ValueError("account busy")
+                    raise SubmissionNotSent(
+                        "VENUE_READINESS_BLOCKED",
+                        stage=stage,
+                        code="ACCOUNT_PROTOCOL_BUSY",
+                    )
+                stage = "PLAN_REVALIDATION"
                 terms = self.plan(deepcopy(order))
+                stage = "SETTINGS"
                 settings = (
                     None
                     if self.configure is None
@@ -256,12 +263,15 @@ class GuardedOpeningSubmit:
                     or settings.get("status") != "VERIFIED"
                 ):
                     raise ValueError("venue symbol settings unverified")
+                stage = "REFERENCE"
                 reference = self.reference(order["symbol"])
+                stage = "REFERENCE_REVALIDATION"
                 strategy_reference = (
                     None
                     if self.validate_reference is None
                     else self.validate_reference(deepcopy(order), deepcopy(reference))
                 )
+                stage = "READINESS_INSPECT"
                 proof = self.readiness.inspect(
                     symbol=order["symbol"],
                     quantity=order["quantity"],
@@ -278,6 +288,7 @@ class GuardedOpeningSubmit:
                     proof["strategy_reference"] = strategy_reference
                 if settings is not None:
                     proof["symbol_settings"] = settings
+                stage = "PROOF_COMMIT"
                 key = StateKey(
                     **asdict(scope),
                     namespace="opening-readiness-v1",
@@ -375,6 +386,7 @@ class GuardedOpeningSubmit:
                     )
                     if written.code != "APPLIED":
                         raise ValueError("readiness proof already consumed")
+                stage = "FINAL_DEADLINE"
                 now = self.readiness.clock()
                 if (
                     proof["blockers"]
@@ -382,10 +394,14 @@ class GuardedOpeningSubmit:
                     or not proof["finished_at_ms"] <= now < proof["deadline_ms"]
                 ):
                     raise ValueError("readiness blocked or expired")
-            except SubmissionNotSent:
+            except SubmissionNotSent as exc:
                 # Preserve a typed, redacted cause across settings/readiness.
-                raise
+                raise SubmissionNotSent(
+                    exc.reason, stage=exc.stage or stage, code=exc.code
+                ) from None
             except Exception:  # noqa: BLE001 - no call to submit has occurred
-                raise SubmissionNotSent("VENUE_READINESS_BLOCKED") from None
+                raise SubmissionNotSent(
+                    "VENUE_READINESS_BLOCKED", stage=stage
+                ) from None
             # Never catch this exception as definitely not sent.
             return self.submit(order)

@@ -212,7 +212,11 @@ class ExecutionRunner:
                 order_id,
                 expected_version=before["version"] + 1,
                 status="REJECTED",
-                evidence={"reason": exc.reason, "submission_sent": False},
+                evidence={
+                    "reason": exc.reason,
+                    "submission_sent": False,
+                    **exc.diagnostic_evidence(),
+                },
             )
             return "REJECTED" if applied else "RACE_LOST"
         except Exception as exc:  # noqa: BLE001 - transport may have accepted the order

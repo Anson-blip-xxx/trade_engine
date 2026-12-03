@@ -193,3 +193,15 @@ active=[]、执行账户ACTIVE，health_observation为PARTIAL而非整链绿灯�
 期限仍有7.05秒。同账户coverage审计的前后快照覆盖该单 PREPARED→REJECTED，
 该审计在整段持有同一账户协议锁，强烈支持锁争用；没有历史pg_locks证据，
 不把推断写成确定事实，也不重试已拒绝订单或绕过账户锁。
+
+为避免下次仍只看到笼统的 VENUE_READINESS_BLOCKED，补充白名单诊断：
+原REJECTED事件可附加pre_submit.stage/code，协议锁未取得明确记录
+ACCOUNT_PROTOCOL_BUSY；其他阶段仅记录固定阶段与PRE_SUBMIT_FAILED，
+不记录异常原文、SQL、响应或密钥。FINAL_DEADLINE是最终proof/期限总检查，
+不能把该阶段失败全部解释为超时。提交/解锁异常仍保留UNKNOWN，
+原未发送原因、CAS和拒绝终态不变，不增加重试或交易权限。
+
+诊断合并后的真实PG回归（readiness/settings/协议锁释放/reduce-only/
+managed portfolio/策略代际/流动性/account draining，含18项新纯测）：
+**196 passed / 78.29秒**（`/tmp/v2-data-qa.CV6lsO`），临时PG已回收。
+嵌套的已验证诊断保留原stage/code，防止外层阶段替换导致安全拒绝误变UNKNOWN。
