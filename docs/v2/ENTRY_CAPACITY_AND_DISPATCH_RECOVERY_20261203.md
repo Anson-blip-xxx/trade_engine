@@ -345,3 +345,87 @@ quant行情需求已在2.19–2.67秒补齐，但多条原任务40秒以上一�
 外层owner、未冻结producer→market/account→store→INTENT→PREPARED，以及
 连接复用后DRAINING仍拒绝。观测并发lease峰值≤4，业务事务不跨外部读。
 没有向币安发送测试交易；临时PG已回收。
+
+## 367900e 发布与连续验收
+
+代码已推送V2远端，发布包
+`/opt/trade-engine-v2/releases/job-capacity-367900e-20261203`。
+同配置generation17→18 DRAINING，核验未决OPEN为空、原两仓止损不变；
+控制器确认MainPID=0/cgroup消失后原子切换。新PID3090595，NRestarts=0。
+管理CURRENT后generation19 ACTIVE；账户管理角色第一次在源码目录运行因
+不可导入v2_core而退出、没有写入，改在只读release目录运行同一命令成功。
+正常coverage核验曾临时BUSY（RESUME_COVERAGE_UNAVAILABLE），没有绕过它；
+随后旧worker退出、二次coverage完成，约09:52实际route44 ACTIVE/blockers=[]。
+配置digest仍9641e331…34；market/dashboard PID均未改变。
+
+09:52后的签名只读核验原QNTUSDT -0.8、RESOLVUSDT -3367及其原生止损均不变，
+普通挂单为空。管理完成记录09:52:12/25/38/51、09:53:04/17均为CLEAR，
+recovery/protection/exits全部CLEAR。看板HTTP200/337ms。
+
+前几个S3批100条耗时12.51–13.84秒（此前约24秒）；quant20条约2.64–3.18秒。
+09:55尚无新的自然INTENT/成交，不能把这些指标当成已成交验收。
+固定新到cohort由09:52:36开始独立跟踪，未完成前不宣布吞吐完全恢复。
+
+该轮现场验收仍未通过：3分钟新到S3非END333条中274条确认expiry前尝试，
+59条始终attempts=0（82.3%及时）。漏项全部在expiry前已建task；初见TTL
+14条>60秒、27条30–60秒、18条≤30秒，不能解释成输入即将过期。
+漏项task建立时剩余11.65–58.19秒，中位32.85秒。
+
+已经证实一个独立的游标跳洞缺陷：领取按事件/历史/lane优先级而非单纯
+expiry+UUID顺序，但checkpoint却写所选最大位置。5秒刷新替换窗口后，
+head100之外的较小UUID未尝试身份会落在游标后方。两条新信号初见TTL
+66.61/61.53秒，09:55:33已建task仍余56.44秒；09:56:08其当前有效rank
+124/128、cursor132，至09:56:29cursor155→165→178→188→194→200，二者
+一直attempts=0到09:56:30过期；同期头部重复尝试17→58。不是纯容量不足。
+
+quant单独跟踪的32个既有CANDLE_ARCHIVE_STALE任务全部在有效期内attempt
+递增，证明重试调度有实际改善；该3分钟没有新到quant（15分钟目录窗口），
+不能把既有重试数据混成新到按时率，也不以attempt递增推定行情已恢复。
+
+下一补丁将持久cursor限定为真实已尝试/完成的连续前缀；临时不可领取
+窗口仍允许本批有界向后探测，但不能将这种物理扫描当作已完成进度。
+
+补充有界expiry桶核验：59漏项全在各桶rank>100；09:54:30桶167条中42个
+漏项rank105–165、但成功可到167，09:55:30桶13漏项rank102–137、成功可到139。
+同333新到样本在expiry前137条仅attempt1、96条attempt2、41条attempt3、
+59条attempt0，证明至少178次重复尝试与未尝试中段并存。
+quant32条独立追踪结束时全部已清除CANDLE_ARCHIVE_STALE：14条变为量能
+未确认、18条变为结构未确认。它们仍是正常DEFERRED，不代表下单或盈利。
+
+另发现健康分类误报：在事实与配置验证完整后，NO_BUDGET/
+REFERENCE_PRICE_DRIFT是拒绝追价，却被合并为全局BLOCKED。增补仅将
+DEFERRED+NO_BUDGET+REFERENCE_PRICE_DRIFT+execution_authorized=False精确
+组合视作评估完成；保留DEFERRED、原因、原重试与零许可。其他NO_BUDGET、
+未知数据、维护、history、持久化、保护及dispatch故障仍阻塞健康判断。
+
+连续前缀专项首轮隔离PG：156 passed / 1 failed，156.69秒
+（`/tmp/v2-data-qa.asCmiL`，临时数据库已回收）。失败的是持续有头部重试
+及尾部追加时，较晚提交到head100之外的信号不能及时轮转回来。没有放宽
+断言或部署该候选：短尾页虽已全部尝试，但旧逻辑只在row=None时回绕，
+头部一直可领取就不会出现这个条件；需将有证据的尾部回绕与“没有任务”
+解耦，且不能越过任何已知attempt=0缺口。
+
+归因精度：typed入口没有配置事件priority_events，现场不能具体归因于
+TREND/PUMP等事件优先级；history/live/head/rotation等排序与expiry+UUID
+游标顺序不同，最大已选UUID不等于连续处理前缀这一缺陷仍有直接证据。
+
+10:10–10:12对quant新15分钟窗口补查：最新200条中51条仍保留行情陈旧
+错误；固定抽取10个身份两次检查均attempts=1，部分已等待3–6分钟，说明
+前述32条恢复不是全quant恢复证明。10个符号的ClickHouse分钟归档与head
+一致，10:12:03其中6个距最近收盘63秒、4个123秒（90秒新鲜度要求）。
+XAN/XRP/币安人生的需求兑现曾分别为3.978/4.992/4.568秒，但原信号仍未
+重试，错过可用行情窗口；既有真实局部数据等待，也有领取覆盖缺口。
+本次不放宽行情新鲜度或把未知数据改成健康，发布后继续同身份核验。
+
+第二轮33文件隔离PG：1303 passed / 1 failed，445.28秒
+（`/tmp/v2-data-qa.ckbx6g`，临时数据库已回收）。原latecommit失败用例和新
+空尾忙head用例均通过。唯一失败是missing/foreign任务测试的末断言仍期望
+完整短尾停在最后UUID；新契约要求最后缺口真实领取后回绕(None,None)。
+此前缺失/异consumer/未提交/attempt0不得越过的全部断言均通过。只修正
+末端契约断言并补明确短尾条件，生产实现不变，另跑专项复核后才发布。
+
+最终两个专项文件隔离PG **72 passed / 44.60秒**
+（`/tmp/v2-data-qa.SMapGd`，临时数据库已回收），包括已修正末断言、真实
+latecommit/忙head回绕、原中段缺口、事务回滚、精确PK查询及预期拒绝分类。
+生产源码与上述33文件回归相同，仅测试预期修正；72项与1303项有重叠，
+不相加为独立测试数量，也不把相关回归称为全仓库全量或实盘成交验收。

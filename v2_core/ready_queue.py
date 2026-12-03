@@ -1,5 +1,7 @@
 """Optional hot task projection; original tasks and leases remain authoritative."""
 
+from uuid import UUID
+
 from psycopg import Error
 
 
@@ -78,6 +80,16 @@ BOUNDED_TASKS_CTE = """bounded_tasks AS MATERIALIZED (
     WHERE t.signal_id=p.signal_id),"""
 BOUNDED_TASKS_SOURCE = "bounded_tasks q JOIN v2_strategy_tasks t ON t.ctid=q.task_tid"
 
+# Progress is derived from canonical attempts/completion, never from projection
+# membership, absence, due time or the UUID chosen by a priority sort. LIMIT is
+# inside each LATERAL probe so even bad consumer statistics cannot scan history.
+_LIVE_ATTEMPTED_SQL = """SELECT p.signal_id::text FROM unnest(%s::uuid[]) p(signal_id)
+    CROSS JOIN LATERAL (
+        SELECT t.signal_id,t.attempts,t.completed_at FROM v2_strategy_tasks t
+        WHERE t.consumer=%s AND t.signal_id>=p.signal_id
+        ORDER BY t.signal_id LIMIT 1) t
+    WHERE t.signal_id=p.signal_id AND (t.attempts>0 OR t.completed_at IS NOT NULL)"""
+
 
 def _live_head(conn, *, source, environment, now, size):
     """Revisit a bounded valid prefix, without moving any rotation cursor."""
@@ -148,8 +160,56 @@ def checkpoint_claim_live(conn, *, consumer, source, environment, cursor):
     )
 
 
+def claim_live_progress(page, *, signal_id=None):
+    """Advance only the contiguous attempted prefix, in the claim transaction.
+
+    A priority-selected high UUID cannot certify earlier unseen first attempts.
+    A detached in-batch scan keeps its progress local; the next refresh/job must
+    revisit the persisted hole. Missing metadata is not proof of progress.
+    """
+    done = page.get("live_contiguous_done")
+    if done is None:
+        return None
+    positions = page["live_positions"]
+    if signal_id is not None:
+        if signal_id not in positions:
+            # A busy head must not prevent wrap at an already-proven finite
+            # tail (including an empty tail). Otherwise continuously appended
+            # high UUIDs can keep a late commit outside the head unseen forever.
+            if page["live_tail"] != (None, None) or any(
+                str(identity) not in done for identity in page["live_rotating_ids"]
+            ):
+                return None
+        else:
+            done.add(signal_id)
+    if not page["live_progress_attached"]:
+        return None
+    cursor = page["live_checkpoint"]
+    for identity in page["live_rotating_ids"]:
+        identity = str(identity)
+        if identity not in done:
+            break
+        cursor = positions[identity]
+    else:
+        if signal_id is None or page["live_tail"] == (None, None):
+            # A fully-attempted finite tail can wrap without waiting for an
+            # empty claim: head retries may keep every claim nonempty. No-due
+            # alone is insufficient; leased/future/missing attempt=0 is a hole.
+            cursor = page["live_tail"]
+    return cursor if cursor != page["live_checkpoint"] else None
+
+
 def bounded_claim_page(
-    conn, *, consumer, source, environment, now, mode, size=100, advance_live=True
+    conn,
+    *,
+    consumer,
+    source,
+    environment,
+    now,
+    mode,
+    size=100,
+    advance_live=True,
+    live_scan_after=None,
 ):
     """Two independent seek windows; cursors are hints, never task authority.
 
@@ -170,8 +230,28 @@ def bounded_claim_page(
         or type(now) is not int
         or now < 0
         or type(advance_live) is not bool
+        or (
+            live_scan_after is not None
+            and (
+                advance_live
+                or type(live_scan_after) is not tuple
+                or len(live_scan_after) != 2
+            )
+        )
     ):
         raise ValueError("BOUNDED_CLAIM_PAGE_REQUIRED")
+    if live_scan_after is not None and live_scan_after != (None, None):
+        scan_expiry, scan_identity = live_scan_after
+        if (
+            type(scan_expiry) is not int
+            or scan_expiry < 0
+            or type(scan_identity) not in (str, UUID)
+        ):
+            raise ValueError("BOUNDED_CLAIM_PAGE_REQUIRED")
+        try:
+            UUID(str(scan_identity))
+        except ValueError:
+            raise ValueError("BOUNDED_CLAIM_PAGE_REQUIRED") from None
     key = (consumer, source, environment)
     conn.execute(
         "INSERT INTO v2_strategy_claim_cursors(consumer,source,environment) "
@@ -185,7 +265,11 @@ def bounded_claim_page(
         key,
     ).fetchone()
     # A seek cursor behind the moving current-time boundary has no value.
-    live_after = expiry is not None and expiry > now
+    durable_after = expiry is not None and expiry > now
+    seek_expiry, seek_id = (
+        (expiry, live_id) if live_scan_after is None else live_scan_after
+    )
+    live_after = seek_expiry is not None and seek_expiry > now
     live = conn.execute(
         "SELECT signal_id,((snapshot->>'expires_at_ms')::bigint) AS expiry "
         "FROM v2_inbound_signals WHERE source=%s AND environment=%s "
@@ -196,7 +280,13 @@ def bounded_claim_page(
             else ""
         )
         + "ORDER BY ((snapshot->>'expires_at_ms')::bigint),signal_id LIMIT %s",
-        (source, environment, now, *((expiry, live_id) if live_after else ()), size),
+        (
+            source,
+            environment,
+            now,
+            *((seek_expiry, seek_id) if live_after else ()),
+            size,
+        ),
     ).fetchall()
     head = (
         _live_head(conn, source=source, environment=environment, now=now, size=size)
@@ -214,6 +304,17 @@ def bounded_claim_page(
     ).fetchall()
     next_live = (live[-1][1], live[-1][0]) if len(live) == size else (None, None)
     next_ready = history[-1][0] if len(history) == size else None
+    rotating_ids = [row[0] for row in live]
+    rotating_keys = {str(identity) for identity in rotating_ids}
+    # The runtime uses size=100. Larger compatibility pages remain bounded by
+    # the existing size<=200 contract; no new raw task/history scan is added.
+    contiguous_done = {
+        row[0]
+        for row in conn.execute(
+            _LIVE_ATTEMPTED_SQL, (rotating_ids, consumer)
+        ).fetchall()
+        if row[0] in rotating_keys
+    }
     conn.execute(
         "UPDATE v2_strategy_claim_cursors SET live_expiry_ms=%s,live_signal_id=%s,"
         "ready_signal_id=%s,prefer_history=%s,updated_at=clock_timestamp() "
@@ -225,7 +326,6 @@ def bounded_claim_page(
             *key,
         ),
     )
-    rotating_ids = [row[0] for row in live]
     head_ids = [row[0] for row in head]
     live_ids = list(dict.fromkeys(rotating_ids + head_ids))
     history_ids = [row[0] for row in history]
@@ -239,7 +339,9 @@ def bounded_claim_page(
         "history_ids": history_ids,
         "live_positions": {str(row[0]): (row[1], row[0]) for row in live},
         "live_tail": next_live,
-        "live_checkpoint": (expiry, live_id) if live_after else (None, None),
+        "live_checkpoint": (expiry, live_id) if durable_after else (None, None),
+        "live_contiguous_done": contiguous_done,
+        "live_progress_attached": live_scan_after is None,
         "live_scanned": len(live_ids),
         "live_head_scanned": len(head),
         "live_rotating_scanned": len(live),

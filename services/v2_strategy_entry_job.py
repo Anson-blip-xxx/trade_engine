@@ -37,6 +37,29 @@ _COMPLETE = frozenset({"PREPARED", "EXISTING_ORDER", "IGNORED", "EXPIRED"})
 _NO_SETUP_REASONS = TYPED_NO_SETUP_REASONS
 
 
+def _expected_candidate_wait(outcome):
+    """A completed evaluation may refuse entry without a system failure.
+
+    This is not a permission, terminal receipt or exception classifier. Only
+    the existing NO_SETUP vocabulary and one audited sizing refusal qualify;
+    other NO_BUDGET/data/control outcomes remain visible as blockers.
+    """
+    if type(outcome) is not dict or outcome.get("status") != "DEFERRED":
+        return None
+    reason = outcome.get("reason")
+    if type(reason) is not str:
+        return None
+    if outcome.get("observation") == "NO_SETUP" and reason in _NO_SETUP_REASONS:
+        return reason
+    if (
+        outcome.get("observation") == "NO_BUDGET"
+        and reason == "REFERENCE_PRICE_DRIFT"
+        and outcome.get("execution_authorized") is False
+    ):
+        return reason
+    return None
+
+
 def _cursor(connect, scope, source):
     with connect() as conn:
         conn.execute("SET LOCAL statement_timeout='500ms'")
@@ -282,16 +305,14 @@ def run_entry_work(
                 ):
                     prepared = candidate_producer.prepare(signal_id)
                     if prepared.get("status") == "DEFERRED":
-                        # A proven absence of a setup is a successful scan,
-                        # not an unhealthy worker. Do not ACK it: later
-                        # closed bars can still produce a fresh structure.
-                        # Unknown data, sizing or ownership failures must
-                        # remain visible blockers, never inferred healthy.
-                        if (
-                            prepared.get("observation") == "NO_SETUP"
-                            and prepared.get("reason") in _NO_SETUP_REASONS
-                        ):
-                            expected_waits[signal_id] = prepared["reason"]
+                        # A proven NO_SETUP or explicit quote-drift refusal
+                        # completes evaluation, not the signal. Keep DEFERRED
+                        # and its normal retry cadence; no receipt/permission
+                        # is created. Unknown data, other sizing and ownership
+                        # failures still block the operational classification.
+                        expected = _expected_candidate_wait(prepared)
+                        if expected is not None:
+                            expected_waits[signal_id] = expected
                         return {
                             **prepared,
                             "signal_id": signal_id,

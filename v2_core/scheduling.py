@@ -21,6 +21,7 @@ from v2_core.ready_queue import (
     bounded_claim_page,
     bounded_discovery_page,
     checkpoint_claim_live,
+    claim_live_progress,
     queue_mode,
 )
 
@@ -1039,6 +1040,7 @@ class StrategyScheduler:
             else "t.completed_at IS NULL"
         )
         claim_page = None
+        live_scan_after = None
         claim_page_reads = 0
         hot_discovery_rounds = int(bounded_hot_discovery)
         last_hot_discovery = self.monotonic() if bounded_hot_discovery else None
@@ -1109,6 +1111,9 @@ class StrategyScheduler:
                             )
                         diagnostics["hot_discovery_scanned"] += scanned
                         claim_page = refreshed_page
+                        # A timed refresh always rechecks the durable prefix;
+                        # a prior local scan must not make its holes invisible.
+                        live_scan_after = None
                     except Exception as exc:  # noqa: BLE001 - old window remains authoritative
                         diagnostics["failures"].append(
                             {
@@ -1139,6 +1144,7 @@ class StrategyScheduler:
                         now=worker.runtime._now(),
                         mode=mode,
                         advance_live=False,
+                        live_scan_after=live_scan_after,
                     )
                     claim_page_reads += 1
                 if claim_page is not None:
@@ -1293,35 +1299,37 @@ class StrategyScheduler:
                     ),
                 ).fetchone()
                 if bounded_claims:
-                    if row is None:
-                        # Only an exhausted/unclaimable window advances past
-                        # its tail. A failed transaction rolls this hint back.
+                    cursor = claim_live_progress(
+                        claim_page, signal_id=None if row is None else row[0]
+                    )
+                    if cursor is not None:
                         checkpoint_claim_live(
                             conn,
                             consumer=consumer,
                             source=worker.source,
                             environment=worker.scope.environment,
-                            cursor=claim_page["live_tail"],
+                            cursor=cursor,
                         )
-                    elif row[0] in claim_page["live_positions"]:
-                        # Do not skip the other 99 live inputs after claiming
-                        # one. Next disposable job resumes after real progress.
-                        cursor = claim_page["live_positions"][row[0]]
-                        previous = claim_page["live_checkpoint"]
-                        if previous[0] is None or cursor > previous:
-                            checkpoint_claim_live(
-                                conn,
-                                consumer=consumer,
-                                source=worker.source,
-                                environment=worker.scope.environment,
-                                cursor=cursor,
-                            )
-                            claim_page["live_checkpoint"] = cursor
+                        claim_page["live_checkpoint"] = cursor
             metrics["claim_ms"] += (
                 time.perf_counter() - claimed_at
             ) * 1000 - rediscovery_ms
             if row is None:
                 if bounded_claims and claim_page_reads < 4:
+                    # Preserve bounded rotation past an unavailable page, but
+                    # never persist its unattempted holes as completed progress.
+                    # Next batch/timed refresh resumes from canonical progress.
+                    fully_attempted = (
+                        claim_page.get("live_progress_attached", False)
+                        and "live_contiguous_done" in claim_page
+                        and all(
+                            str(identity) in claim_page["live_contiguous_done"]
+                            for identity in claim_page["live_rotating_ids"]
+                        )
+                    )
+                    live_scan_after = (
+                        None if fully_attempted else claim_page["live_tail"]
+                    )
                     claim_page = None
                     continue
                 diagnostics["stop_reason"] = (
