@@ -1020,3 +1020,115 @@ SETTLEMENT_ANALYSIS_DEGRADED，允许无episode（查询失败时不能伪造交
 财务CLEAR保持独立；真正干净恢复才能清除该发现。33项health/projection隔离
 回归通过（14.69秒，`/tmp/v2-data-qa.A1jy3Y`，DB已清理），覆盖去重/重启保留、
 恢复、未结算财务不可被错误标成CLEAR。此补丁未放宽原结算授权。
+
+19:15–19:30行情连接复用单独验收（原controller未变）：固定528条quant，48次
+采样及20秒尾部，无读失败、截断或版本/路由变化。528条全部在原TTL内首试，
+493条（93.37%）数据阶段及时通过，35条未证明通过；相比前窗418条增加75条，
+仍不能宣称全部问题解决。最终stale47条含12条曾通过，ever-stale207、恢复167；
+首试观测上界中位392.485秒/P95 752.967秒/最大812.796秒。未通过35条中9条
+仅试1次、10条2次、16条3次，最老到期重试拖177.694秒。新鲜头覆盖192–473，
+中位352；证书始终528。19:18附近隔离QA负载与本窗重叠，保留这一混杂因素。
+全528逐ID工件直接写入0600文件（不再依赖可能截断的工具stdout）：
+`/tmp/v2-market-acceptance.p0Lp5c/quant_1796296500000_1796297400000_1796297420206633584.json`，
+SHA256 `559fd7e72dde8bc46f44eb01216c0020c5ef93f703694a97b92bf5094e5e1769`。
+
+3252a20已提交并推送v2，19:31:08仅发布controller：
+`/opt/trade-engine-v2/releases/bounded-outcomes-3252a20-20261203`，PID1121656。
+35→36 DRAINING后未决OPEN为空，旧进程/cgroup退出确认，再切软链启动；同绑定
+管理CURRENT后发布37 ACTIVE，原生路由请求52→53。19:32:50实际53 ACTIVE、
+blockers=[]、未决OPEN为空。交接期间曾有RECOVERING_SOURCE、
+RESUME_COVERAGE_UNAVAILABLE、SOURCE_PROCESS_NOT_STOPPED及旧epoch entry
+失败，恢复后需继续核验，不能删去这些瞬态证据。market PID1041760未重启，
+数据库/Redis/ClickHouse/看板均未重启；策略config_digest、原TTL与风险参数不变。
+新进程cwd与`V2_TYPED_QUANT_MARKET_RETRY_RANK=true`已核验；quant仍40条/6000ms。
+发布前签名只读确认RESOLV/SHELL/SPK/USUAL四仓均有交易所条件止损、普通挂单
+为空，没有手工下单、平仓或合成信号。本版本尚待独立完整quant与S3固定窗验收。
+
+定时清理另查到确定的部署缺项（此处仅记录诊断，尚未执行DDL/删除）：线上
+`v2_s3_frames`约1308万行，缺少仓库20261126迁移要求的(state_id,state_version)
+索引。PG日志19:20:55确认5秒QueryCanceled发生在首个候选SELECT、尚未删除；
+只读EXPLAIN出现frames全表扫描，最后成功run706停在11月20日。既有线上
+CONCURRENTLY脚本与当前schema兼容；应在完整信号验收窗之后单独实施，不能
+在窗中建大索引混淆性能结果。新索引估计0.6–1.2GB，构建需多轮扫描和额外
+临时/WAL余量；其成功也不等于清理恢复，仍需验证计划和定时job。原保护引用、
+最低保留期、批次与超时不得放宽。
+
+发布后独立只读检查：19:32:50 ACTIVE之后5个quant batch均HEAD_ORDERED，40条
+耗时3.93–4.44秒，无rank fallback；TV/S3未启用该排序。19:34:19–19:34:49
+60次有界pg_stat_activity采样捕获新OUTCOME查询1次11ms，未捕获旧无界SQL，
+这不是其绝对不存在的证明。ACTIVE后未见FAILED/STOPPED job或新batch failure；
+19:35:46 PID不变/NRestarts0、route53 ACTIVE、健康检查点新鲜且findings空。
+看板GET200仍正确显示PARTIAL/TYPED_ROUTE_AND_QUEUE_NOT_VERIFIED，不把未核验
+队列标成健康。重启后的签名库存再次确认四仓原生条件止损均在。
+
+3252a20首轮S3 19:34–19:37到达872条（290.7/min），至19:39按原TTL跟踪：
+872全部及时首试，543数据阶段通过、329 EVENT_END及时IGNORED，迟到/未试/
+首试UNKNOWN均0，CANDLE_ARCHIVE_STALE为0，无cap/readfail/PID或epoch变化。
+首试观测上界P50 10.245秒/P95 21.256秒/最大33.704秒；46条后续EXPIRED不能
+抹去此前及时处理证据。本窗低于前332.3/min，不宣称更高峰值承载证明。
+全872工件：`/tmp/v2-market-acceptance.p0Lp5c/s3_1796297640000_1796297820000_1796297940169920338.json`，
+SHA256 `1fec8fcdd39e57c0ffdddd6aa3f627f444e25251475231ce3917941087f7ebef`。
+
+并行负载S3 19:47–19:50（quant突发同时运行），至19:52：953条（317.7/min），
+原轮询口径936条原TTL内首试，806数据通过+130 END及时IGNORED，17条首试时点
+UNKNOWN；0未试、0CANDLE_ARCHIVE_STALE、0读错/截断/版本变化。首试观测上界
+P50 13.290秒/P95 26.264秒/最大32.382秒，133条到达时剩余TTL不足30秒。
+原完整工件保留不改：
+`/tmp/v2-market-acceptance.p0Lp5c/s3_1796298420000_1796298600000_1796298720196453608.json`，
+SHA256 `3a6fc2b1fa901171a248442bd25155675c51c10385e15607874c0bc0b7712348`。
+
+边界17条单独补证，不能默改原轮询口径：第一次轮询为19:47:30.040，比原TTL
+晚40ms；但17条均attempts=1、持久TYPED_WAIT_NO_SETUP_*、无receipt，持久
+next_attempt_at已比各自expiry早896–4807ms。实际部署和repo scheduling.py
+SHA256同为`22f9fc9dbee0c72c3504ef44f8f8af6cc249c9cfe6874b308a99afc1a50bba91`，
+代码在同一原子ACK UPDATE写入该结果及`next_attempt_at=clock_timestamp()+delay`，
+interval严格校验1..3600，typed入口不覆盖默认5秒，NO_SETUP路径delay非负。
+因此按数据库时间戳，这17条数据判断/ACK发生在due之前，也早于原TTL，无须
+倒减假定延迟或利用窗后重算。补证后953/953及时处理，823数据阶段通过+130
+END忽略；数据通过仍不是候选或成交证明。原artifact与原UNKNOWN分类均保留。
+
+完整quant联合验收19:45–20:00及20秒尾部：固定528条全部在原TTL内首试，且
+全部至少一次越过归档/行情阶段，未证明及时通过数从前窗35降到0；这是本窗
+逐ID证据，不是未来所有负载保证。48次观察无读失败/截断/进程路由变化，证书
+始终528。首试全部完成于19:55:40观察点，数据阶段全部通过于19:56:40观察点；
+首试观测延迟上界中位346.158秒、P95 606.184秒、最大626.688秒。因此仍有约
+10分钟首试长尾，不能宣称已经达到低延迟目标，更不能依靠延长TTL掩盖它。
+
+首次越过行情阶段后的判断为512 NO_SETUP（量能323、结构168、主动流12、
+延伸9）、2 NO_BUDGET、14明确UNKNOWN输入（ZERO_ATR 11、
+TAKER_FLOW_UNAVAILABLE 3）。这些明确判断不等于528个有效候选/成交；未知
+输入不得当作通过风控。曾stale195条，其中191随后在TTL内通过、其余存在先
+通过后stale等时序；最后仍stale26条均有此前及时通过证据，不声称行情永不
+过期。新鲜头覆盖224–504、中位384。尾部receipt 16 EXPIRED/512 NONE也不是
+成交证明。完整工件：
+`/tmp/v2-market-acceptance.p0Lp5c/quant_1796298300000_1796299200000_1796299220125911177.json`，
+SHA256 `eb858f9ef0433d7bd61bfaa1c6a828804d8d050954a0285d49c182844a009d44`。
+
+20:00完整验收结束后，单独执行既有`retention-reference-index.sql`线上并发
+建索引脚本，精确目标为trade_v2_testnet.trade_v2.v2_s3_frames，预先核验无同名
+索引、无运行超过3秒的查询、磁盘约71GiB可用。保留lock_timeout 5秒、
+statement_timeout 15分钟、maintenance_work_mem 64MB、并行维护为0；仅对该
+构建backend尝试降低CPU/IO优先级，不改变交易进程配置。脚本20:05前退出0，
+CREATE INDEX和最终精确定义校验成功；没有手工执行清理或删除。
+
+独立复核新索引valid/ready/live均true，非唯一btree(state_id,state_version)、
+默认uuid/int8 opclass，无predicate/expression/include，大小530710528 bytes
+（约506MiB）。原清理候选只读EXPLAIN耗时30.81ms：1308万frames全表扫描
+已替换为双键Index Scan，但business_state SeqScan→history BitmapScan→Sort
+仍在LIMIT 200之前，估计cost274426。规划耗时不是执行耗时，索引成功不能
+被写成清理恢复成功。
+
+20:05–20:06以原tradev2maintenance身份单次执行现有CLI，不带`--apply`，保留
+原5秒statement/500ms lock预算。已先核验线上函数false分支不执行DELETE或
+INSERT；它会取维护锁和候选行锁，不能称纯只读。结果QueryCanceled、退出1，
+事务回滚，没有删除和新增清理审计。未延长预算、未手工触发apply，原每小时
+timer配置不变。结论：引用索引缺项已修复，诊断历史候选枚举仍需物理有界化；
+定时清理问题尚未解决，不能列为通过项。约70GiB磁盘余量不是无限积累的许可。
+
+20:06后末次核验：market PID1041760、controller PID1121656均active/running、
+NRestarts=0，strategy generation37/route epoch53 ACTIVE、blockers=[]、风险配置
+digest不变。最近3分钟13次管理CLEAR，exits/protection/recovery均CLEAR，行情
+约405更新/min。签名只读库存仍为RESOLV/SHELL/SPK/USUAL四仓，原生条件止损
+逐一存在、普通挂单为空；没有手工交易。新controller ACTIVE以来查询未见新
+OPEN intent，因此本轮验收证明输入消费/判断与持仓管理，不声称新版本已验证
+新的自然开仓成交或盈利；此前SPK实际成交属于a92版本，不能移花接木。
