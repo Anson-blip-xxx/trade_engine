@@ -624,12 +624,16 @@ def test_main_uses_only_local_sandbox_ports_and_preserves_original_reader_limits
     def reader_factory(value, **kwargs):
         assert value is client
         reader_settings.append(kwargs)
-        return "original-reader"
+        return SimpleNamespace(read=lambda *a, **kw: (a, kw))
 
     def certify(**kwargs):
-        assert kwargs["cache"] is cache and kwargs["archive"] == "original-reader"
+        assert kwargs["cache"] is cache and client_settings == []
         assert kwargs["write_certificates"] is write
         assert kwargs["symbols"] == [TARGET] and kwargs["limit"] == 16
+        for _ in range(2):
+            assert kwargs["archive"].read(TARGET, closed_at_ms=CLOSED) == (
+                (TARGET,), {"closed_at_ms": CLOSED}
+            )
         return {"dry_run": not write, "written": 0}
 
     monkeypatch.setitem(sys.modules, "redis", SimpleNamespace(Redis=redis_factory))
@@ -654,3 +658,62 @@ def test_main_uses_only_local_sandbox_ports_and_preserves_original_reader_limits
         "send_receive_timeout": 5, "query_limit": 0, "query_retries": 0,
     }]
     assert set(reader_settings[0]) == {"clock_ms"}
+
+
+def test_main_empty_uncertified_page_never_constructs_ch_client(monkeypatch, capsys):
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("EMPTY_PAGE_MUST_NOT_CONTACT_ARCHIVE")
+
+    monkeypatch.setitem(sys.modules, "redis", SimpleNamespace(
+        Redis=lambda **kwargs: SimpleNamespace(close=lambda: calls.append("cache-close"))
+    ))
+    monkeypatch.setitem(sys.modules, "clickhouse_connect", SimpleNamespace(get_client=forbidden))
+    monkeypatch.setattr(subject, "ClosedMarketReader", forbidden)
+    monkeypatch.setattr(subject.PostgresBootstrapPort, "symbols", lambda *a, **kw: [])
+    assert subject.main(["--uncertified-only"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["selected"] == result["attempted"] == result["written"] == 0
+    assert calls == ["cache-close"]
+
+
+@pytest.mark.parametrize("failure", ["client", "reader", "round", "cache_close"])
+def test_main_lazy_archive_failure_closes_only_constructed_resources(monkeypatch, failure):
+    calls = []
+
+    def cache_close():
+        calls.append("cache-close")
+        if failure == "cache_close":
+            raise RuntimeError("cache-close")
+
+    def client_factory(**kwargs):
+        calls.append("client-open")
+        if failure == "client":
+            raise RuntimeError("client")
+        return SimpleNamespace(close=lambda: calls.append("client-close"))
+
+    def reader_factory(*args, **kwargs):
+        calls.append("reader-open")
+        if failure == "reader":
+            raise RuntimeError("reader")
+        return SimpleNamespace(read=lambda *a, **kw: None)
+
+    def certify(**kwargs):
+        kwargs["archive"].read(TARGET)
+        if failure == "round":
+            raise RuntimeError("round")
+        return {"written": 0}
+
+    monkeypatch.setitem(sys.modules, "redis", SimpleNamespace(
+        Redis=lambda **kwargs: SimpleNamespace(close=cache_close)
+    ))
+    monkeypatch.setitem(sys.modules, "clickhouse_connect",
+                        SimpleNamespace(get_client=client_factory))
+    monkeypatch.setattr(subject, "ClosedMarketReader", reader_factory)
+    monkeypatch.setattr(subject, "certify_market_cache", certify)
+    with pytest.raises(RuntimeError, match=failure.replace("_", "-")):
+        subject.main(["--symbols", TARGET])
+    assert calls.count("client-open") == 1
+    assert calls.count("cache-close") == 1
+    assert calls.count("client-close") == (failure != "client")

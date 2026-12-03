@@ -8,6 +8,7 @@ submit orders, acquire credentials, invent legacy scores, or scan the universe.
 """
 
 import json
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from uuid import UUID
@@ -42,6 +43,24 @@ from v2_core.strategy_sizing import (
 )
 
 _CLOCK = "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
+_DIAGNOSTIC_TIME_FIELDS = (
+    "state_read_ms",
+    "deployment_ms",
+    "catalog_ms",
+    "market_read_ms",
+    "candidate_build_ms",
+    "account_facts_ms",
+)
+_MAX_DIAGNOSTIC_MS = 3600000
+_MAX_DIAGNOSTIC_CALLS = 1000
+
+
+def _diagnostic_tick():
+    try:
+        value = time.monotonic_ns()
+        return value if type(value) is int and value >= 0 else None
+    except Exception:  # noqa: BLE001 - diagnostics are not a trading dependency
+        return None
 
 
 def _policies(binding):
@@ -191,12 +210,67 @@ class CandidateProducer:
         self.store = store_factory(connect)
         self.market_max_age_ms = market_max_age_ms
         self.market_refresh = market_refresh
-        # A producer lives only for this scoped job. The catalog still reads
-        # the full current DB row and clock on every prepare; only validation
-        # of identical canonical bytes can be reused within the batch.
-        self.catalog = Catalog(
-            self._read_connection, binding.scope.environment, self._now
+        # One producer belongs to one finite job. Keep sub-millisecond work
+        # until the final snapshot; no identity or market/account payload is
+        # retained by these optional, bounded diagnostics.
+        self._diagnostic_values = dict.fromkeys(
+            (*_DIAGNOSTIC_TIME_FIELDS, "account_facts_calls"), 0
         )
+        # A producer lives only for this scoped job. Catalog freshness/current
+        # content is checked on every prepare; only previously validated bytes
+        # with the same current database fingerprint can be reused in the batch.
+        self.catalog = Catalog(
+            self._read_connection,
+            binding.scope.environment,
+            self._now,
+            immutable_row_cache=True,
+        )
+
+    @property
+    def counters(self):
+        """Detached, fixed-key job totals; never an execution/health decision."""
+        result = {}
+        for name in (*_DIAGNOSTIC_TIME_FIELDS, "account_facts_calls"):
+            value = self._diagnostic_values.get(name)
+            upper = (
+                _MAX_DIAGNOSTIC_MS * 1000000
+                if name in _DIAGNOSTIC_TIME_FIELDS
+                else _MAX_DIAGNOSTIC_CALLS
+            )
+            if type(value) is int and 0 <= value <= upper:
+                result[name] = (
+                    value // 1000000 if name in _DIAGNOSTIC_TIME_FIELDS else value
+                )
+        return result
+
+    @contextmanager
+    def _measure(self, name, *, account_call=False):
+        started = _diagnostic_tick()
+        if account_call:
+            try:
+                self._diagnostic_values["account_facts_calls"] = min(
+                    _MAX_DIAGNOSTIC_CALLS,
+                    self._diagnostic_values["account_facts_calls"] + 1,
+                )
+            except Exception:  # noqa: BLE001,S110 - preserve original business behavior
+                pass
+        try:
+            yield
+        finally:
+            try:
+                ended = _diagnostic_tick()
+                if (
+                    name in _DIAGNOSTIC_TIME_FIELDS
+                    and type(started) is int
+                    and type(ended) is int
+                    and ended >= started
+                ):
+                    self._diagnostic_values[name] = min(
+                        _MAX_DIAGNOSTIC_MS * 1000000,
+                        self._diagnostic_values[name] + ended - started,
+                    )
+            except Exception:  # noqa: BLE001,S110 - retain original result/exception
+                pass
 
     @contextmanager
     def _read_connection(self):
@@ -206,7 +280,7 @@ class CandidateProducer:
             yield conn
 
     def _state(self, identity):
-        with self._read_connection() as conn:
+        with self._measure("state_read_ms"), self._read_connection() as conn:
             return self.store.read(
                 conn, scope=self.scope, source=self.source, signal_id=identity
             )
@@ -262,22 +336,25 @@ class CandidateProducer:
         # Short probe; never hold route/account/signal locks during reader I/O.
         with self.write():
             pass
-        deployment = StrategyDeployments(self._read_connection, self.registry).read(
-            self.binding.scope, self.instance_id
-        )
+        with self._measure("deployment_ms"):
+            deployment = StrategyDeployments(self._read_connection, self.registry).read(
+                self.binding.scope, self.instance_id
+            )
         if deployment is None or deployment.mode != "ACTIVE":
             return self._deferred(identity, "STRATEGY_PRODUCER_DEPLOYMENT_DISABLED")
         self.registry.resolve_entry(deployment)
         builder_policy, sizing_policy, config = _policies(deployment)
-        catalog = self.catalog.snapshot(config["catalog_max_age_ms"])
+        with self._measure("catalog_ms"):
+            catalog = self.catalog.snapshot(config["catalog_max_age_ms"])
         rules = _rules(catalog["contracts"].get(snapshot["symbol"]), snapshot["symbol"])
         try:
-            frame = self.market.read_latest(
-                snapshot["symbol"],
-                closed_at_ms=state.now_ms // 60000 * 60000,
-                not_before_ms=snapshot["observed_at"],
-                max_age_ms=self.market_max_age_ms,
-            )
+            with self._measure("market_read_ms"):
+                frame = self.market.read_latest(
+                    snapshot["symbol"],
+                    closed_at_ms=state.now_ms // 60000 * 60000,
+                    not_before_ms=snapshot["observed_at"],
+                    max_age_ms=self.market_max_age_ms,
+                )
         except ValueError as exc:
             if str(exc) in {"CANDLE_ARCHIVE_STALE", "CANDLE_HISTORY_INCOMPLETE"}:
                 self._request_market_refresh(snapshot, str(exc))
@@ -301,20 +378,22 @@ class CandidateProducer:
             return self._deferred(identity, "STRATEGY_PRODUCER_WAIT_CLOSED_MINUTE")
         if not 0 <= latest.now_ms - frame.closed_at_ms < self.market_max_age_ms:
             return self._deferred(identity, "STRATEGY_PRODUCER_MARKET_STALE")
-        initial = build_candidate(
-            frame.bars,
-            symbol=frame.symbol,
-            environment=frame.environment,
-            closed_at_ms=frame.closed_at_ms,
-            available_at_ms=frame.available_at_ms,
-            decided_at_ms=latest.now_ms,
-            policy=builder_policy,
-        )
+        with self._measure("candidate_build_ms"):
+            initial = build_candidate(
+                frame.bars,
+                symbol=frame.symbol,
+                environment=frame.environment,
+                closed_at_ms=frame.closed_at_ms,
+                available_at_ms=frame.available_at_ms,
+                decided_at_ms=latest.now_ms,
+                policy=builder_policy,
+            )
         if initial.status != "CANDIDATE":
             return self._deferred(identity, initial.reason, observation=initial.status)
         # Account I/O is bounded by its port/process owner, never run in a DB tx.
         try:
-            facts = self.account(state, deployment, frame)
+            with self._measure("account_facts_ms", account_call=True):
+                facts = self.account(state, deployment, frame)
         except ValueError as exc:
             # Only this exact account-facts refusal is a normal candidate
             # wait. Do not catch errors from market/sizing/execution/freeze,
@@ -351,15 +430,16 @@ class CandidateProducer:
             raise ValueError("CONTRACT_CATALOG_STALE")
         if not 0 <= now - frame.closed_at_ms < self.market_max_age_ms:
             return self._deferred(identity, "STRATEGY_PRODUCER_MARKET_STALE")
-        decision = build_candidate(
-            frame.bars,
-            symbol=frame.symbol,
-            environment=frame.environment,
-            closed_at_ms=frame.closed_at_ms,
-            available_at_ms=frame.available_at_ms,
-            decided_at_ms=now,
-            policy=builder_policy,
-        )
+        with self._measure("candidate_build_ms"):
+            decision = build_candidate(
+                frame.bars,
+                symbol=frame.symbol,
+                environment=frame.environment,
+                closed_at_ms=frame.closed_at_ms,
+                available_at_ms=frame.available_at_ms,
+                decided_at_ms=now,
+                policy=builder_policy,
+            )
         if decision.status != "CANDIDATE":
             return self._deferred(
                 identity, decision.reason, observation=decision.status

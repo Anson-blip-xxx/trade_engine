@@ -323,6 +323,21 @@ _JOB_METRIC_BOUNDS = dict.fromkeys(
     ("elapsed_ms", "maintenance_ms", "scan_ms", "entry_ms", "dispatch_ms"), 3600000
 )
 _JOB_METRIC_BOUNDS.update(certified_hits=1000, certified_fallbacks=1000)
+_PRODUCER_METRIC_BOUNDS = {
+    **dict.fromkeys(
+        (
+            "state_read_ms",
+            "deployment_ms",
+            "catalog_ms",
+            "market_read_ms",
+            "candidate_build_ms",
+            "account_facts_ms",
+        ),
+        3600000,
+    ),
+    "account_facts_calls": 1000,
+}
+_JOB_METRIC_BOUNDS.update(_PRODUCER_METRIC_BOUNDS)
 
 
 def _bounded_metrics(values, bounds):
@@ -333,7 +348,7 @@ def _bounded_metrics(values, bounds):
     for key, upper in bounds.items():
         value = values.get(key)
         if (type(value) is int and 0 <= value <= upper) or (
-            key != "processed"
+            key not in {"processed", "account_facts_calls"}
             and type(value) is float
             and math.isfinite(value)
             and 0 <= value <= upper
@@ -994,6 +1009,7 @@ def _run_connected_typed_runtime_job(stop, config, source, metrics, connect):
     client = _market_client()
     cache = None
     reader = None
+    producer = None
     try:
         reader = ClosedMarketReader(client, clock_ms=_clock)
         if config.certified_market_cache:
@@ -1091,6 +1107,15 @@ def _run_connected_typed_runtime_job(stop, config, source, metrics, connect):
             return "BLOCKED"
         return "BLOCKED" if maintenance_blocked else result["status"]
     finally:
+        if producer is not None:
+            try:
+                metrics.update(
+                    _bounded_metrics(
+                        getattr(producer, "counters", None), _PRODUCER_METRIC_BOUNDS
+                    )
+                )
+            except Exception:  # noqa: BLE001,S110 - diagnostics cannot replace an order result/error
+                pass
         if config.certified_market_cache and reader is not None:
             try:
                 metrics.update(

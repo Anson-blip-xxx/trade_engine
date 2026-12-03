@@ -257,7 +257,8 @@ def test_producer_reuses_catalog_only_within_its_own_job(monkeypatch):
         pass
 
     class ProbeCatalog:
-        def __init__(self, connect, environment, clock):
+        def __init__(self, connect, environment, clock, *, immutable_row_cache):
+            assert immutable_row_cache is True
             self.connect, self.environment, self.clock = connect, environment, clock
             self.calls = []
             made.append(self)

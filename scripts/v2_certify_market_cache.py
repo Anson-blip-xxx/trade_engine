@@ -389,18 +389,28 @@ def main(argv=None):
         socket_connect_timeout=0.2, socket_timeout=0.2, retry_on_timeout=False,
         retry=Retry(NoBackoff(), 0),
     )
-    client = None
+    client = reader = None
+    clock_ms = lambda: time.time_ns() // 1_000_000
+
+    class LazyArchive:
+        def read(self, *args, **kwargs):
+            nonlocal client, reader
+            # Client construction itself performs metadata I/O. Empty pages must
+            # not contact CH, and first construction belongs to the round budget.
+            if client is None:
+                client = clickhouse_connect.get_client(
+                    host="127.0.0.1", port=18123, database="trade_v2_testnet",
+                    username="tradev2strategy", password="", connect_timeout=1,
+                    send_receive_timeout=5, query_limit=0, query_retries=0,
+                )
+            if reader is None:
+                reader = ClosedMarketReader(client, clock_ms=clock_ms)
+            return reader.read(*args, **kwargs)
+
     try:
-        # This existing SELECT-only role supplies immutable reader metadata.
-        client = clickhouse_connect.get_client(
-            host="127.0.0.1", port=18123, database="trade_v2_testnet",
-            username="tradev2strategy", password="", connect_timeout=1,
-            send_receive_timeout=5, query_limit=0, query_retries=0,
-        )
-        clock_ms = lambda: time.time_ns() // 1_000_000
         result = certify_market_cache(
             read_head=pg.head, cache=cache,
-            archive=ClosedMarketReader(client, clock_ms=clock_ms),
+            archive=LazyArchive(),
             write_certificate=pg.write, select_symbols=pg.symbols,
             symbols=args.symbols, after=args.after, limit=args.limit,
             budget_ms=args.budget_ms, write_certificates=args.write_certificates,
@@ -412,9 +422,11 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0
     finally:
-        cache.close()
-        if client is not None:
-            client.close()
+        try:
+            cache.close()
+        finally:
+            if client is not None:
+                client.close()
 
 
 if __name__ == "__main__":

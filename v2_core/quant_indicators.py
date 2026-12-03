@@ -11,6 +11,7 @@ from decimal import Decimal, localcontext
 
 VERSION = "quant-closed-bars-v1"
 MINUTE = 60_000
+_DECIMAL_BOUND = Decimal("1e20")
 
 
 def decimal(value):
@@ -22,12 +23,10 @@ def decimal(value):
         result = Decimal(value)
     except Exception as exc:
         raise ValueError("QUANT_DECIMAL_INVALID") from exc
-    if (
-        not result.is_finite()
-        or abs(result) > Decimal("1e20")
-        or abs(result.as_tuple().exponent) > 200
-        or len(result.as_tuple().digits) > 128
-    ):
+    if not result.is_finite() or abs(result) > _DECIMAL_BOUND:
+        raise ValueError("QUANT_DECIMAL_RANGE")
+    parts = result.as_tuple()
+    if abs(parts.exponent) > 200 or len(parts.digits) > 128:
         raise ValueError("QUANT_DECIMAL_RANGE")
     return result
 

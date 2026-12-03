@@ -178,13 +178,17 @@ def contracts(response):
 
 
 class Catalog:
-    def __init__(self, connect, environment, clock_ms):
+    def __init__(self, connect, environment, clock_ms, *, immutable_row_cache=False):
         if environment not in {"SANDBOX", "LIVE"}:
             raise ValueError("MARKET_ENVIRONMENT_REQUIRED")
+        if type(immutable_row_cache) is not bool:
+            raise ValueError("CATALOG_ROW_CACHE_FLAG_INVALID")
         self.connect, self.environment, self.clock = connect, environment, clock_ms
         # Only immutable bytes which passed canonical validation and the stored
         # digest are remembered. Never retain a listing object or its freshness.
         self._verified_catalog = None
+        self._immutable_row_cache = immutable_row_cache
+        self._verified_row = None
 
     @staticmethod
     def _plain_json(value):
@@ -224,6 +228,8 @@ class Catalog:
         return self.snapshot(max_age_ms)["contracts"]
 
     def snapshot(self, max_age_ms):
+        if self._immutable_row_cache:
+            return self._row_snapshot(max_age_ms)
         with self.connect() as c:
             row = c.execute(
                 "SELECT observed_at_ms,contracts,digest FROM v2_market_catalog WHERE environment=%s",
@@ -255,6 +261,56 @@ class Catalog:
                 raise ValueError("CONTRACT_CATALOG_CORRUPT")
             self._verified_catalog = (encoded, fingerprint)
         return {"observed_at_ms": row[0], "contracts": row[1], "digest": row[2]}
+
+    def _row_snapshot(self, max_age_ms):
+        """Revalidate the current PG row, without retransmitting unchanged JSON.
+
+        The stored catalog digest alone is NOT a change detector. PostgreSQL
+        computes SHA-256 from the actual current JSONB on every statement. A
+        prior canonical/digest proof may only be reused for identical JSONB
+        bytes AND the same declared digest. No timestamp, existence, listing
+        or permission is cached. The per-instance memo contains strings only;
+        each caller receives a detached object. Opt-in for short-lived jobs.
+        """
+        import json
+
+        previous = self._verified_row
+        row_hash, claimed_digest = (None, None) if previous is None else previous[:2]
+        with self.connect() as c:
+            row = c.execute(
+                "WITH catalog_row_proof AS MATERIALIZED ("
+                "SELECT observed_at_ms,digest,contracts,"
+                "encode(sha256(convert_to(contracts::text,'UTF8')),'hex') AS row_hash "
+                "FROM v2_market_catalog WHERE environment=%s), "
+                "checked AS MATERIALIZED (SELECT *, "
+                "coalesce(row_hash=%s AND digest=%s,false) AS reuse FROM catalog_row_proof) "
+                "SELECT observed_at_ms,digest,row_hash,reuse,"
+                "CASE WHEN reuse THEN NULL ELSE contracts END FROM checked",
+                (self.environment, row_hash, claimed_digest),
+            ).fetchone()
+        if row is None or not 0 <= self.clock() - row[0] <= max_age_ms:
+            raise ValueError("CONTRACT_CATALOG_STALE")
+        if row[3] is True:
+            if (
+                previous is None
+                or (row[2], row[1]) != previous[:2]
+                or row[4] is not None
+            ):
+                raise ValueError("CONTRACT_CATALOG_CORRUPT")
+            data = json.loads(previous[2])
+        else:
+            data = row[4]
+            encoded = canonical(data)
+            fingerprint = digest(encoded)
+            if fingerprint != row[1]:
+                raise ValueError("CONTRACT_CATALOG_CORRUPT")
+            # Bounded acceleration only; unusually large valid catalogs still
+            # use the complete original read/validation path on the next call.
+            if len(encoded.encode("utf-8")) <= 8 * 1024 * 1024:
+                self._verified_row = (row[2], fingerprint, encoded)
+            else:
+                self._verified_row = None
+        return {"observed_at_ms": row[0], "contracts": data, "digest": row[1]}
 
 
 class HostBudget:

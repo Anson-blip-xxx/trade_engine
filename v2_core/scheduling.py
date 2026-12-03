@@ -1367,9 +1367,21 @@ class StrategyScheduler:
                             lane_args += (indexed_retries,)
                     lane_order += (
                         "CASE WHEN t.signal_id=ANY(%s::uuid[]) AND t.attempts=0 "
-                        "THEN 0 ELSE 1 END,"
                     )
                     lane_args += (claim_page["live_ids"],)
+                    if not history_turn:
+                        # A bounded page is a discovery hint, not a cached TTL
+                        # permit. Its head/rotation may expire before refresh.
+                        # Keep current first attempts ahead of those stale
+                        # members, including high UUIDs supplied only by the
+                        # first-attempt index. Explicit history/decision and
+                        # market-retry reservation turns retain their order.
+                        lane_order += (
+                            "AND (s.snapshot->>'observed_at')::bigint<=%s "
+                            "AND (s.snapshot->>'expires_at_ms')::bigint>%s "
+                        )
+                        lane_args += (worker.runtime._now(), worker.runtime._now())
+                    lane_order += "THEN 0 ELSE 1 END,"
                     # Preserve first-attempt priority and historical recovery,
                     # then give both live lanes a share. A hot prefix cannot
                     # starve the rotating tail, nor can tail retries hide late

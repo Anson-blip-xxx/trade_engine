@@ -809,3 +809,71 @@ statement200ms/lock100ms，辅助写在savepoint内失败不能撤销主head；�
 （`/tmp/v2-data-qa.n4sC6C`，数据库已回收）；bootstrap专属socket上限最后收紧为
 5秒、零自动重试，给12秒硬期限内的游标清理留余量，原严格读取server5秒不变。
 独立审查通过；全局PG不可达/进程初始化失败仍只保证不伪造证据，不保证推进。
+
+### c5f9d8a 发布、补证与恢复交接
+
+提交已推送 feature/v2-architecture；发布目录
+`/opt/trade-engine-v2/releases/certified-market-c5f9d8a-20261203`。
+新增两个辅助表迁移以单事务成功应用。market PID789969、controller PID800637，
+均核验实际 cwd 和进程内显式开关；dashboard/PG/Redis/CH/nginx 未重启。
+同策略 config_digest 不变，generation31→32 DRAINING，精确未决 OPEN 查询为空，
+旧 controller PID/cgroup 确认退出后切换。管理检查 CURRENT 后发布 generation33
+ACTIVE，经 account-admin 原生请求流程提交 epoch51，实际路由 ACTIVE/blockers=[]。
+没有直接改写路由，没有绕过恢复检查或强制开仓。
+
+重启期间 DRAINING 的 OPEN fence 被现有外层统一记成 typed-entry-job FAILED，
+其 metrics 仅维护阶段（quant另有scan）；异常发生在凭据/CH/cache构造之前。
+这是恢复交接状态的诊断表达缺口，不是已证明的认证缓存故障。管理日志在交接
+附近短暂 protection/exits BLOCKED，随后连续 CLEAR；不能只看进程 active 判断
+交易恢复。QNT/VVV 后续由原有管理逻辑 PLAN_R_TRAIL 自然退出，OPEN/CLOSE 均
+FILLED且数量相抵、episode SETTLED；RESOLV/USUAL仍 ACTIVE，STOP_MARKET NEW，
+保护 WAITING_TRIGGER，未人工平仓或改保护参数。
+
+初次独立补证完成时 uncertified CURRENT heads=0。手工 bootstrap 与第一次
+oneshot 重叠期间出现一次预期进度 CAS 冲突，随后重读继续，不回写旧游标。
+定时器启用后真实每约16–17秒运行；空选集轮次0归档读取、进度继续环绕，当前
+528个 CURRENT head 均匹配 observed/frame 证书。客户端构造可能仍查询CH元数据，
+因此这里不把“零归档读取”误称为“零CH请求”。
+
+部署后只读逐字段比较3个真实缓存窗口，与严格归档 bars_json 全等；认证读取
+56.14/57.00/62.72ms，对照124.72/94.66/102.99ms。这是有限基准，不是全链路
+吞吐证明。首批S3已有118命中/0回退，但整体仍需观察固定完整到达cohort，
+quant需观察完整15分钟528标的窗口，不能用若干成功样本替代验收。
+
+### 认证命中之后的高峰反例与第二轮修复
+
+c5f9d8a 在18:11–18:14固定完整S3到达窗口收到1030条（343.33/min），
+观察到全体原期限之后：613及时首试、85确定迟到、290过期未试、42时点未知。
+其中方向性688条为398/59/204/27。未及时或未知417条中356条UUID位于a–f，
+ARKM/ETH有入库后尚余83秒、最终仍attempts=0的反例，不能全部归因于晚入库。
+该窗批诊断869次处理、664 first_live/205 first_expired/0 retry，认证569命中/
+0回退；批结束时刻口径不等于逐claim精确切窗，不能拿869代替cohort分母1030。
+
+18:17–18:20独立窗口470/470及时首试，P95延迟观测上界18.01秒。但输入仅
+156.67/min，比前窗少54%；低负载通过不推翻高峰失败。最终748次attempt含278
+重试，不能声称没有重试。两轮均完整有界分页、原TTL、不丢弃未知样本。
+
+发现确定的排序错误：claim page内的live/head成员会随时间过期，但首试优先
+CASE未复核当前原始期限，且排在最终freshness排序之前；因此过期低UUID可
+压住仅由indexed-first提供的有效高UUID。修复只在正常live turn先核验原TTL，
+显式history/decision与行情重试保留原份额，不扩大扫描页、不跳过lease或幂等。
+
+重复目录读取也有可量化开销：每候选传输/解析约360KB的完整528合约目录。
+新增短job显式启用的行内容验证复用：每次PG新statement计算实际JSONB的SHA256，
+与已完整canonical/摘要验证的不可变字符串同时匹配才省掉重复传输；不是仅信任
+存储的digest或更新时间。当前行缺失/变化/过期/DB失败不能复用，调用方得到
+独立副本，最多保留8MiB，未改变目录和下单安全检查。12次真实只读对照完全一致，
+本轮中位旧33.51ms/新18.31ms，不把此有限基准当作最终吞吐。
+
+数值校验仅提升固定Decimal上界常量、复用同一次as_tuple结果，原精度/范围/
+异常顺序不变。81组固定边界测试及独立1120组precision/rounding/Emin/Emax/trap
+对照的数值、异常、Context flags均等价。补充7项白名单job阶段统计定位状态读/
+目录/行情/候选/账户读取，失败也计耗时，不记账号或敏感payload，不控制交易。
+补证脚本改为第一次实际archive.read才构造CHclient，空页不再连CH查询元数据。
+
+新排序/目录/producer/claim diagnostics隔离PG：140 passed/59.26秒
+（`/tmp/v2-data-qa.146zVN`）；热页刷新、历史恢复、策略runtime/reader/builder、
+数值与补证联合隔离PG：810 passed/164.36秒（`/tmp/v2-data-qa.112s12`），
+两库均已回收。初次只读SQL探针发现current_catalog是PG关键字，已改CTE别名并
+由真实PG回归覆盖；不能用先前纯stub通过代替SQL验收。下一次发布后仍须真实
+峰值cohort和完整quant窗口复核，不宣称本轮已彻底消除容量不足。
