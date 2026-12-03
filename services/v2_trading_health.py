@@ -89,7 +89,8 @@ def settlement_health_projection(cycle, *, connect=None, scope=None):
         for episode, record in sorted(result["outcomes"].items())
         if record.get("status") == "BLOCKED"
     ]
-    if not errors:
+    diagnostic = result.get("diagnostic")
+    if not errors and diagnostic is None:
         return True, None
     return True, {
         "cycle_id": cycle.get("cycle_id"),
@@ -97,6 +98,10 @@ def settlement_health_projection(cycle, *, connect=None, scope=None):
         "episodes": errors,
         "financial_status": "CLEAR",
         "execution_authorized": False,
+        # The result validator already restricts this to one fixed safe code.
+        # A failed selector has no episode identity; never fabricate one or
+        # confuse missing derived evidence with a healthy analysis lane.
+        **({"error_code": diagnostic} if diagnostic is not None else {}),
     }
 
 

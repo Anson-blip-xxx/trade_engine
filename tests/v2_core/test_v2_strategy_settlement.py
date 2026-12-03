@@ -588,17 +588,15 @@ def test_outcome_scan_rotates_past_poison_without_authoritative_cursor(monkeypat
             return self.rows
 
     class Connection:
-        def execute(self, sql, params):
+        def execute(self, sql, params=()):
+            if sql.startswith("SET "):
+                return None
+            if sql.startswith("SELECT raw.intent_id::text"):
+                after = params[0] if params else ""
+                return Result([(item,) for item in identifiers if item > after][:100])
             if "AND e.status='SETTLED'" in sql:
-                after, limit = params[-2:]
-                return Result(
-                    [
-                        (item,)
-                        for item in sorted(identifiers, key=lambda i: (i <= after, i))[
-                            :limit
-                        ]
-                    ]
-                )
+                physical, limit = params[0], params[-1]
+                return Result([(item,) for item in physical[:limit]])
             return Result([])
 
     stage = DirectionalSettlementStage.__new__(DirectionalSettlementStage)

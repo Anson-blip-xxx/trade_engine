@@ -98,6 +98,26 @@ def test_only_verified_cash_lag_allows_other_entry_without_releasing_or_settling
     assert not venue.calls and not venue.income.calls
 
 
+def test_derived_scan_diagnostic_preserves_exact_entry_clearance(database, closed):
+    runtime, episode, _, stage, result, proof = setup(database, closed)
+    before = runtime.data.trace(episode)
+    annotated = {**result, "diagnostic": "DERIVED_OUTCOME_UNAVAILABLE"}
+    answer = stage.entry_clearance(annotated, proof)
+    assert answer is not None
+    assert answer["status"] == "ENTRY_CLEAR_PENDING_INCOME"
+    assert answer["execution_authorized"] is False
+    assert answer["settlement_authorized"] is False
+    assert answer["risk_reservations_retained"] is True
+    assert runtime.data.trace(episode) == before
+    # Diagnostic allowlisting does not weaken the actual financial conditions.
+    annotated["settlements"][episode] = {
+        "status": "BLOCKED",
+        "reason": "WALLET_CASH_MISMATCH",
+        "settlement_authorized": False,
+    }
+    assert stage.entry_clearance(annotated, proof) is None
+
+
 @pytest.mark.parametrize("enabled", [None, False, 1, "true"])
 def test_default_off_or_nonboolean_policy_never_changes_old_block(
     database, closed, enabled

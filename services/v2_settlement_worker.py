@@ -37,12 +37,14 @@ class SettlementPorts:
     binding: ManagementBinding
     select: object
     job_args: tuple
+    on_attempt: object = None
 
     def __post_init__(self):
         if (
             type(self.binding) is not ManagementBinding
             or not callable(self.select)
             or type(self.job_args) is not tuple
+            or (self.on_attempt is not None and not callable(self.on_attempt))
         ):
             raise ValueError("EXPLICIT_SETTLEMENT_PORTS_REQUIRED")
 
@@ -76,18 +78,35 @@ def _bootstrap(tenant, target, _values):
         scope=scope,
         clock_ms=lambda: time.time_ns() // 1000000,
     )
+    held_outcome = None
 
     def select(kind, after):
+        nonlocal held_outcome
         with guard(operation="MANAGE"):
             pass  # Never pin the route lock across the selection query.
+        if kind == "OUTCOME" and held_outcome is not None:
+            return held_outcome
         rows = (
             stage._pending_episodes(after=after, limit=1)
             if kind == "FINANCIAL"
-            else stage._pending_outcomes(after=after, limit=1)
+            # Its inspection hint also advances through verified/foreign pages;
+            # the worker's attempted-episode hint cannot represent that progress.
+            # Neither hint grants financial clearance; both reset on bootstrap.
+            else stage._pending_outcomes(after=stage._outcome_after, limit=1)
         )
-        return rows[0][0] if rows else None
+        selected = rows[0][0] if rows else None
+        if kind == "OUTCOME":
+            held_outcome = selected
+        return selected
 
-    return SettlementPorts(binding, select, (binding,))
+    def on_attempt(kind, episode):
+        nonlocal held_outcome
+        if kind == "OUTCOME":
+            if held_outcome != episode:
+                raise ValueError("OUTCOME_ATTEMPT_IDENTITY_MISMATCH")
+            held_outcome = None
+
+    return SettlementPorts(binding, select, (binding,), on_attempt)
 
 
 def run_settlement_work(
@@ -376,6 +395,8 @@ class SettlementWorker:
                     result = self._finish_job()
                     # Attempt cursor only; never proof of financial completion.
                     cursors[kind] = episode
+                    if ports.on_attempt is not None:
+                        ports.on_attempt(kind, episode)
                     if result["status"] == "COMPLETED":
                         self._update("COMPLETED", kind=kind, success=True)
                 except Exception:  # Never expose DB/credential text.

@@ -67,6 +67,38 @@ def test_successful_or_empty_analysis_has_no_degraded_finding():
     assert settlement_health_projection({"phases": {}}) == (False, None)
 
 
+def test_failed_selector_is_degraded_without_fabricated_episode_or_cash_block():
+    payload = cycle()
+    result = payload["phases"]["settlement"]
+    result["outcomes"] = {}
+    result["diagnostic"] = "DERIVED_OUTCOME_UNAVAILABLE"
+    original = deepcopy(payload)
+    assert settlement_health_projection(payload) == (True, {
+        "cycle_id": payload["cycle_id"],
+        "observed_at_ms": payload["finished_at_ms"],
+        "episodes": [],
+        "error_code": "DERIVED_OUTCOME_UNAVAILABLE",
+        "financial_status": "CLEAR",
+        "execution_authorized": False,
+    })
+    assert payload == original
+    del result["diagnostic"]
+    assert settlement_health_projection(payload) == (True, None)
+
+
+def test_selector_diagnostic_cannot_reclassify_unsettled_financial_work():
+    payload = cycle()
+    result = payload["phases"]["settlement"]
+    result["diagnostic"] = "DERIVED_OUTCOME_UNAVAILABLE"
+    result["status"] = "BLOCKED"
+    result["settlements"][EPISODE] = {
+        "status": "BLOCKED", "error_code": "WALLET_CASH_MISMATCH"
+    }
+    assert settlement_health_projection(payload) == (False, None)
+    result["status"] = "CLEAR"  # A mislabeled top-level status is insufficient.
+    assert settlement_health_projection(payload) == (False, None)
+
+
 def test_analysis_uses_existing_watchdog_dedup_and_unknown_health_is_not_recovery():
     assert CODE in BUSINESS_HEALTH_MESSAGES
     assert "不授予开仓权限" in BUSINESS_HEALTH_MESSAGES[CODE]
@@ -99,7 +131,8 @@ def test_analysis_uses_existing_watchdog_dedup_and_unknown_health_is_not_recover
     ]
 
 
-def test_integration_analysis_debounce_survives_restart_and_recovers(database):
+@pytest.mark.parametrize("source", ["episode", "selector"])
+def test_integration_analysis_debounce_survives_restart_and_recovers(database, source):
     now = [1000000]
     health = TradingHealth(database, account_id="test-account", clock_ms=lambda: now[0])
     store = BusinessState(database)
@@ -107,6 +140,9 @@ def test_integration_analysis_debounce_survives_restart_and_recovers(database):
         **asdict(health.scope), namespace="trading-pipeline-cycle-v1", key="analysis"
     )
     payload = cycle()
+    if source == "selector":
+        payload["phases"]["settlement"]["outcomes"] = {}
+        payload["phases"]["settlement"]["diagnostic"] = "DERIVED_OUTCOME_UNAVAILABLE"
     store.change(key, expected_version=0, request_key="1", payload=payload, reason="QA")
     assert health() == frozenset()
     grace = PolicyStore(database, health.scope).read().values["health.pipeline_seconds"] * 1000
@@ -115,8 +151,12 @@ def test_integration_analysis_debounce_survives_restart_and_recovers(database):
     assert restarted() == frozenset({CODE})
     report = json.loads(store.read(health.key).payload_json)
     assert report["findings"][CODE]["financial_status"] == "CLEAR"
+    if source == "selector":
+        assert report["findings"][CODE]["episodes"] == []
+        assert report["findings"][CODE]["error_code"] == "DERIVED_OUTCOME_UNAVAILABLE"
     assert "PIPELINE_ENTRY_BLOCKED" not in report["findings"]
     payload["phases"]["settlement"]["outcomes"] = {}
+    payload["phases"]["settlement"].pop("diagnostic", None)
     store.change(key, expected_version=1, request_key="2", payload=payload, reason="QA")
     assert restarted() == frozenset()
 

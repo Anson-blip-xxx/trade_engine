@@ -172,6 +172,45 @@ def one_episode(_case, kind, _after):
     return str(UUID(int=1)) if kind == "FINANCIAL" else None
 
 
+def test_factory_failure_does_not_acknowledge_selected_outcome(workers):
+    pending = [str(UUID(int=11)), str(UUID(int=12))]
+    acknowledgements = []
+
+    def select(_case, kind, _after):
+        return pending[0] if kind == "OUTCOME" and pending else None
+
+    def bootstrap(case):
+        def attempted(kind, episode):
+            acknowledgements.append((kind, episode))
+            assert pending.pop(0) == episode
+
+        return SettlementPorts(
+            case.binding, case.ports.select, (case.binding,), attempted
+        )
+
+    case = workers(select=select, bootstrap=bootstrap)
+    assert case.worker.ready()
+    original_factory = case.worker.job_factory
+    factory_calls = []
+
+    def fail_once(*args, **kwargs):
+        factory_calls.append(1)
+        if len(factory_calls) == 1:
+            raise RuntimeError("QA_FACTORY_FAILURE_BEFORE_CHILD")
+        return original_factory(*args, **kwargs)
+
+    case.worker.job_factory = fail_once
+    case.worker.release()
+    wait_until(lambda: len(case.starts) == 1)
+    assert acknowledgements == []
+    assert pending == [str(UUID(int=11)), str(UUID(int=12))]
+    assert case.starts[0][1][-1] == str(UUID(int=11))
+    case.jobs[0].finish("FAILED")  # Even failed attempts rotate after child exit.
+    wait_until(lambda: len(case.starts) == 2)
+    assert acknowledgements == [("OUTCOME", str(UUID(int=11)))]
+    assert case.starts[1][1][-1] == str(UUID(int=12))
+
+
 def release_and_start(case):
     assert case.worker.ready()
     case.worker.release()

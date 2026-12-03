@@ -541,11 +541,55 @@ class DirectionalSettlementStage:
             ).fetchall()
 
     def _pending_outcomes(self, *, after, limit):
-        """Select missing derived analysis without conflating financial work."""
+        """Inspect one physical PK page, not a LIMIT after a historical scan.
+
+        This process-local inspection hint is never financial completeness.
+        Failed reads leave it unchanged; restart safely replays the first page.
+        """
+        if type(limit) is not int or not 1 <= limit <= 20:
+            raise ValueError("BOUNDED_OUTCOME_SELECTION_REQUIRED")
+        if not isinstance(after, str) or (after and str(UUID(after)) != after):
+            raise ValueError("CANONICAL_OUTCOME_CURSOR_REQUIRED")
         with self.connect() as conn:
-            return conn.execute(
-                f"""SELECT i.intent_id::text FROM v2_trade_intents i
-                    JOIN v2_episodes e ON e.episode_id=i.intent_id
+            conn.execute("SET TRANSACTION READ ONLY")
+            conn.execute("SET LOCAL statement_timeout='2000ms'")
+            conn.execute("SET LOCAL lock_timeout='100ms'")
+
+            def page(cursor):
+                return conn.execute(
+                    "SELECT raw.intent_id::text FROM v2_trade_intents raw "
+                    + ("WHERE raw.intent_id>%s::uuid " if cursor else "")
+                    + "ORDER BY raw.intent_id LIMIT 100",
+                    (cursor,) if cursor else (),
+                ).fetchall()
+
+            physical = page(after)
+            if not physical and after:
+                # One empty seek can wrap once. Never walk extra pages to
+                # compensate for already verified or foreign-scope records.
+                physical = page("")
+            identities = [row[0] for row in physical]
+            if len(identities) > 100:
+                raise ValueError("BOUNDED_OUTCOME_SELECTION_REQUIRED")
+            if not identities:
+                return []
+            state_ids = [
+                StateKey(
+                    **asdict(self.scope), namespace="strategy-outcome-v1", key=item
+                ).identity
+                for item in identities
+            ]
+            pending = conn.execute(
+                f"""WITH physical AS MATERIALIZED (
+                    SELECT * FROM unnest(%s::uuid[],%s::uuid[])
+                      AS page(episode_id,state_id))
+                    SELECT i.intent_id::text FROM physical
+                    JOIN LATERAL (SELECT * FROM v2_trade_intents scoped_intent
+                      WHERE scoped_intent.intent_id=physical.episode_id OFFSET 0)
+                      i ON true
+                    JOIN LATERAL (SELECT * FROM v2_episodes scoped_episode
+                      WHERE scoped_episode.episode_id=i.intent_id OFFSET 0)
+                      e ON true
                     WHERE (i.exchange,i.account_id,i.environment,i.product)=(%s,%s,%s,%s)
                     AND {LIFECYCLE_EPISODE_SQL}
                     AND e.status='SETTLED' AND CASE WHEN EXISTS (
@@ -560,7 +604,8 @@ class DirectionalSettlementStage:
                           JOIN v2_settlements outcome_settlement
                             ON outcome_settlement.episode_id=i.intent_id
                             AND outcome_settlement.revision=e.accounting_revision
-                          WHERE outcome.scope->>'namespace'='strategy-outcome-v1'
+                          WHERE outcome.state_id=physical.state_id
+                          AND outcome.scope->>'namespace'='strategy-outcome-v1'
                           AND outcome.scope->>'key'=i.intent_id::text
                           AND (outcome.scope->>'exchange',outcome.scope->>'account_id',
                                outcome.scope->>'environment',outcome.scope->>'product')
@@ -590,9 +635,17 @@ class DirectionalSettlementStage:
                             =outcome_decision.snapshot->'strategy_plan'->'strategy_id')
                         ELSE NOT EXISTS (SELECT 1 FROM v2_directional_outcomes d
                           WHERE d.episode_id=i.intent_id) END
-                    ORDER BY (i.intent_id::text<=%s),i.intent_id LIMIT %s""",
-                (*asdict(self.scope).values(), after, limit),
+                    ORDER BY i.intent_id LIMIT %s""",
+                (identities, state_ids, *asdict(self.scope).values(), limit),
             ).fetchall()
+            if len(pending) > limit or any(row[0] not in identities for row in pending):
+                raise ValueError("BOUNDED_OUTCOME_SELECTION_REQUIRED")
+        # Do not skip eligible rows beyond the dispatch allowance. Otherwise
+        # advance past the inspected prefix even if it contained no pending work.
+        self._outcome_after = (
+            pending[-1][0] if len(pending) == limit else identities[-1]
+        )
+        return pending
 
     def run_once(self):
         with session_advisory_lock(
@@ -600,9 +653,14 @@ class DirectionalSettlementStage:
         ) as acquired:
             if not acquired:
                 return {"status": "BLOCKED", "reason": "BUSY"}
-            pending = self._pending_outcomes(
-                after=self._outcome_after, limit=self.limit
-            )
+            derived_failure = None
+            try:
+                pending = self._pending_outcomes(
+                    after=self._outcome_after, limit=self.limit
+                )
+            except Exception:  # noqa: BLE001 - derived reads cannot suppress cash settlement
+                pending = []
+                derived_failure = "DERIVED_OUTCOME_UNAVAILABLE"
             outcomes = {}
             for (episode,) in pending:
                 try:
@@ -612,8 +670,6 @@ class DirectionalSettlementStage:
                         "status": "BLOCKED",
                         "error_code": diagnostic_code(exc),
                     }
-                finally:
-                    self._outcome_after = episode
             rows = self._pending_episodes(
                 after=self._settlement_after, limit=self.limit
             )
@@ -646,4 +702,5 @@ class DirectionalSettlementStage:
                 "settlements": results,
                 "outcomes": outcomes,
                 "settlement_authorized": False,
+                **({"diagnostic": derived_failure} if derived_failure else {}),
             }

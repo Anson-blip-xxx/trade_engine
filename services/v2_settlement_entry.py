@@ -81,7 +81,12 @@ def settlement_result_valid(result, *, status, connect=None, scope=None):
     """Keep isolated analysis diagnostics inside their exact known contract."""
     if (
         not isinstance(result, dict)
-        or set(result) != {"status", "settlements", "outcomes", "settlement_authorized"}
+        or set(result) - {"diagnostic"}
+        != {"status", "settlements", "outcomes", "settlement_authorized"}
+        or (
+            "diagnostic" in result
+            and result["diagnostic"] != "DERIVED_OUTCOME_UNAVAILABLE"
+        )
         or result["status"] != status
         or result["settlement_authorized"] is not False
         or not isinstance(result["settlements"], dict)

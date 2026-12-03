@@ -34,9 +34,18 @@ def stage_case(monkeypatch):
     )
 
     class Connection:
-        def execute(self, statement, params):
+        def execute(self, statement, params=()):
             if state.read_error is not None:
                 raise state.read_error
+            if statement.startswith("SET "):
+                return None
+            if statement.startswith("SELECT raw.intent_id::text"):
+                after = params[0] if params else ""
+                return SimpleNamespace(
+                    fetchall=lambda: [
+                        (item,) for item in sorted(state.episodes) if item > after
+                    ][:100]
+                )
             if statement.startswith("SELECT i.exchange,i.account_id"):
                 assert params[0] in state.episodes
                 # Exercise the real immutable-plan reader's legacy branch,
@@ -60,16 +69,17 @@ def stage_case(monkeypatch):
                 )
                 return SimpleNamespace(fetchone=lambda: row)
             if "AND e.status='SETTLED'" in statement:
-                after, limit = params[-2:]
+                identities, limit = params[0], params[-1]
                 values = [
                     (episode,)
                     for episode in sorted(
                         (
                             episode
                             for episode, status in state.episodes.items()
-                            if status == "SETTLED" and episode not in state.recorded
+                            if status == "SETTLED"
+                            and episode not in state.recorded
+                            and episode in identities
                         ),
-                        key=lambda episode: (episode <= after, episode),
                     )[:limit]
                 ]
                 return SimpleNamespace(fetchall=lambda: values)
@@ -228,3 +238,21 @@ def test_unknown_pending_scan_does_not_claim_financial_clearance(stage_case):
         stage.run_once()
 
     assert not state.cash_calls and not state.commits
+
+
+def test_derived_selector_failure_is_diagnostic_not_financial_block(
+    stage_case, monkeypatch
+):
+    stage, state = stage_case
+
+    def fail(**_kwargs):
+        raise TimeoutError("private database text")
+
+    monkeypatch.setattr(stage, "_pending_outcomes", fail)
+    result = stage.run_once()
+    assert result["status"] == "CLEAR"
+    assert result["diagnostic"] == "DERIVED_OUTCOME_UNAVAILABLE"
+    assert result["settlements"][EPISODE]["status"] == "SETTLED"
+    assert state.commits == [EPISODE]
+    assert stage._outcome_after == ""
+    assert "private database" not in str(result)

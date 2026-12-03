@@ -983,3 +983,40 @@ P50 14.403秒、P95 30.074秒、最大44.651秒。END占37.6%，仍不能把其�
 此前广覆盖349项通过，10项新fixture因企图UPDATE不可变信号失败；已改为直接
 INSERT最终信号，未禁用trigger，修正后上述32项全过，不把首次失败算通过。
 ruff/format/compileall/diff检查通过。此时尚未部署，不污染19:15 pool-only窗口。
+
+额外运行观察（未扩大本次清理权限）：19:16各核心进程运行、certifier最近退出
+success；diagnostic-retention每小时仍有5秒左右QueryCanceled失败，已完成批次
+保留。根盘当时约67GiB可用。本次没有删库/清交易历史，也没有将旧一次性维护
+服务failed状态当作当前开仓堵塞。该定时清理失败需要独立按保留规则排查。
+
+派生复盘慢查询根因与修复（代码已测，待controller发布）：
+`DirectionalSettlementStage._pending_outcomes`原本在最外层LIMIT之前，对各候选
+按JSON scope查`v2_business_state`，线上只读EXPLAIN显示约71.6万行Seq Scan
+（估计cost124283）；19:01/19:02不同backend重复同SQL，已运行28秒/14秒。
+不能将这些时长直接归因于数据库锁；一次wait为IO，另一次正在CPU执行。
+
+修复仅派生OUTCOME：原intent UUID PK真实seek每页100条，最多一次空尾回绕，
+页内再查scope/episode/lifecycle；StateKey精确生成state_id，按state/history/
+settlement等主键验证原全部证据。不改FINANCIAL选择及原账户全局结算核验。
+未完成页不表示全库CLEAR，空/已完成/其他账户前缀也能推进；查询失败和事务
+退出失败不推进；重启从头重放。typed worker保留一个未尝试候选，只有子进程
+stop_confirmed后的显式on_attempt才确认，工厂创建失败不会越过该候选。
+派生读取2秒statement/100ms lock timeout；失败保留精确诊断但继续财务阶段。
+诊断字段在原消费validator中显式只允许DERIVED_OUTCOME_UNAVAILABLE，其他
+额外字段/错误值仍拒绝，不因接口形状不兼容而重新耦合开仓阻塞。
+
+独立审查在发布前抓出并修复三项：text输出别名ORDER BY导致PK排序失效、
+dispatch前推进游标、以及新增diagnostic不符合严格四字段消费契约。
+239项隔离联合QA全部通过（117.83秒，nice19/ionice idle，
+`/tmp/v2-data-qa.3uh9UK`，临时DB已关闭清理），包含2万历史行实际EXPLAIN
+ANALYZE检查物理PK页无Sort/SeqScan、205条foreign前缀跨页、坏证据原回归、
+工厂失败held候选、真实pipeline `_stage_clear`/`entry_clearance`消费验证。
+生产只跑只读EXPLAIN，没有对原慢SQL执行ANALYZE。19:21新代码3页只读实测
+36.702/45.276/43.438ms、各页0待补候选且检查游标推进；这不是全库复盘完成
+或新策略盈利证明。没有调用record/settle、交易API或数据库写入。
+
+补齐派生降级的可观测性：通过原结果validator后，精确diagnostic映射既有
+SETTLEMENT_ANALYSIS_DEGRADED，允许无episode（查询失败时不能伪造交易ID），
+财务CLEAR保持独立；真正干净恢复才能清除该发现。33项health/projection隔离
+回归通过（14.69秒，`/tmp/v2-data-qa.A1jy3Y`，DB已清理），覆盖去重/重启保留、
+恢复、未结算财务不可被错误标成CLEAR。此补丁未放宽原结算授权。

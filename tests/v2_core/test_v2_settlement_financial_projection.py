@@ -50,6 +50,27 @@ def test_committed_outcome_failure_is_isolated_without_mutating_diagnostics():
     assert not _stage_clear("settlement", SimpleNamespace(), result)
 
 
+def test_derived_scan_diagnostic_preserves_real_pipeline_financial_projection():
+    stage = object.__new__(DirectionalSettlementStage)
+    result = {**financial_result(), "diagnostic": "DERIVED_OUTCOME_UNAVAILABLE"}
+    assert _stage_clear("settlement", stage, result)
+    assert not _stage_clear(
+        "settlement", stage, {**result, "settlement_authorized": True}
+    )
+    result["settlements"][EPISODE]["status"] = "BLOCKED"
+    assert not _stage_clear("settlement", stage, result)
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    [None, False, "", "DATABASE_FAILURE", {}, ["DERIVED_OUTCOME_UNAVAILABLE"]],
+)
+def test_derived_scan_diagnostic_contract_does_not_allow_arbitrary_fields(diagnostic):
+    stage = object.__new__(DirectionalSettlementStage)
+    result = {**financial_result(), "diagnostic": diagnostic}
+    assert not _stage_clear("settlement", stage, result)
+
+
 @pytest.mark.parametrize(
     ("net_pnl", "accepted"),
     [
@@ -59,7 +80,9 @@ def test_committed_outcome_failure_is_isolated_without_mutating_diagnostics():
         ("0.0000000000000000001", False),
     ],
 )
-def test_settled_financial_amount_accepts_only_exact_storage_precision(net_pnl, accepted):
+def test_settled_financial_amount_accepts_only_exact_storage_precision(
+    net_pnl, accepted
+):
     stage = object.__new__(DirectionalSettlementStage)
     result = financial_result()
     result["settlements"][EPISODE]["net_pnl"] = net_pnl
@@ -71,13 +94,29 @@ def test_settled_financial_amount_accepts_only_exact_storage_precision(net_pnl, 
 @pytest.mark.parametrize(
     "defect",
     [
-        "top_error", "top_extra", "top_blocked", "top_permission", "missing_outcomes",
-        "settlement_collection", "settlement_missing_field", "settlement_extra",
-        "settlement_error", "settlement_unsettled", "settlement_identity",
-        "settlement_permission", "settlement_inventory", "settlement_nan",
-        "settlement_float", "outcome_collection", "outcome_identity",
-        "outcome_extra", "outcome_nested_error", "outcome_unknown_status",
-        "outcome_unsanitized_error", "outcome_missing_error", "outcome_not_record",
+        "top_error",
+        "top_extra",
+        "top_blocked",
+        "top_permission",
+        "missing_outcomes",
+        "settlement_collection",
+        "settlement_missing_field",
+        "settlement_extra",
+        "settlement_error",
+        "settlement_unsettled",
+        "settlement_identity",
+        "settlement_permission",
+        "settlement_inventory",
+        "settlement_nan",
+        "settlement_float",
+        "outcome_collection",
+        "outcome_identity",
+        "outcome_extra",
+        "outcome_nested_error",
+        "outcome_unknown_status",
+        "outcome_unsanitized_error",
+        "outcome_missing_error",
+        "outcome_not_record",
     ],
 )
 def test_unknown_or_financial_failure_cannot_use_analysis_exception(defect):
@@ -172,7 +211,9 @@ def test_income_grace_ignores_only_outcomes_with_current_scoped_settlement(
     selected = SimpleNamespace(
         version=1, deleted=False, payload_json=canonical({"enabled": True})
     )
-    monkeypatch.setattr(entry, "BusinessState", lambda _: SimpleNamespace(read=lambda _: selected))
+    monkeypatch.setattr(
+        entry, "BusinessState", lambda _: SimpleNamespace(read=lambda _: selected)
+    )
     statements = []
 
     class Connection:
@@ -188,17 +229,31 @@ def test_income_grace_ignores_only_outcomes_with_current_scoped_settlement(
                     fetchall=lambda: [(EPISODE,)] if current_settlement else []
                 )
             assert "AND e.status<>'SETTLED'" in statement
-            return SimpleNamespace(fetchall=lambda: [(
-                LAGGING, "BTCUSDT", 1, Decimal(1), Decimal(1), 900,
-                stage.scope.key, "HELD", "10", 1, False,
-            )])
+            return SimpleNamespace(
+                fetchall=lambda: [
+                    (
+                        LAGGING,
+                        "BTCUSDT",
+                        1,
+                        Decimal(1),
+                        Decimal(1),
+                        900,
+                        stage.scope.key,
+                        "HELD",
+                        "10",
+                        1,
+                        False,
+                    )
+                ]
+            )
 
     stage.connect = lambda: nullcontext(Connection())
     result = financial_result()
     result["status"] = "BLOCKED"
     result["settlements"] = {
         LAGGING: {
-            "status": "BLOCKED", "reason": "WAITING_INCOME_LAG",
+            "status": "BLOCKED",
+            "reason": "WAITING_INCOME_LAG",
             "settlement_authorized": False,
         }
     }
@@ -208,7 +263,9 @@ def test_income_grace_ignores_only_outcomes_with_current_scoped_settlement(
     if current_settlement:
         assert answer["status"] == "ENTRY_CLEAR_PENDING_INCOME"
         assert answer["risk_reservations_retained"]
-        assert answer["execution_authorized"] is answer["settlement_authorized"] is False
+        assert (
+            answer["execution_authorized"] is answer["settlement_authorized"] is False
+        )
         assert answer["evidence"]["episodes"][0]["episode"] == LAGGING
     else:
         assert answer is None
