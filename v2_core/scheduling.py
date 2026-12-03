@@ -250,6 +250,7 @@ class StrategyScheduler:
         ):
             raise ValueError("bounded candidate context attempts required")
         self.context_failure_attempts = context_failure_attempts
+        self.last_run_diagnostics = {}
         self._last_reconcile_ms = None
         self._last_expiry_reconcile_ms = None
         # Non-authoritative bounded anti-entropy progress. Each independent
@@ -842,15 +843,19 @@ class StrategyScheduler:
         )
 
     def _discover_hot(self, conn, *, now):
-        """At most two 100-row physical reads; never commit the cursor alone."""
+        """Bounded rotation/head, plus opt-in arrival head; atomic with inserts."""
         worker = self.worker
+        arrival_diagnostics = {}
         page = bounded_discovery_page(
             conn,
             consumer=worker.scope.consumer,
             source=worker.source,
             environment=worker.scope.environment,
             now=now,
+            include_recent=getattr(self, "live_task_hints", False) is True,
+            diagnostics=arrival_diagnostics,
         )
+        self.last_run_diagnostics.update(arrival_diagnostics)
         self._insert_discovered(
             conn,
             pending="""SELECT p.signal_id FROM unnest(%s::uuid[]) p(signal_id)
@@ -1108,6 +1113,8 @@ class StrategyScheduler:
                                 now=worker.runtime._now(),
                                 mode=mode,
                                 advance_live=False,
+                                include_hints=getattr(self, "live_task_hints", False)
+                                is True,
                             )
                         diagnostics["hot_discovery_scanned"] += scanned
                         claim_page = refreshed_page
@@ -1145,9 +1152,13 @@ class StrategyScheduler:
                         mode=mode,
                         advance_live=False,
                         live_scan_after=live_scan_after,
+                        include_hints=getattr(self, "live_task_hints", False) is True,
                     )
                     claim_page_reads += 1
                 if claim_page is not None:
+                    diagnostics["live_hint_status"] = claim_page.get(
+                        "live_hint_status", "DISABLED"
+                    )
                     diagnostics["claim_window"] = {
                         key: claim_page[key]
                         for key in ("live_scanned", "history_scanned")
@@ -1230,6 +1241,13 @@ class StrategyScheduler:
                             worker.runtime._now(),
                             worker.runtime._now(),
                         )
+                        indexed_retries = claim_page.get("live_market_retry_ids", [])
+                        if indexed_retries:
+                            # The index orders same-expiry retries by their
+                            # oldest due time. Preserve that order instead of
+                            # re-sorting them by UUID/head and starving peers.
+                            lane_order += "COALESCE(array_position(%s::uuid[],t.signal_id),2147483647),"
+                            lane_args += (indexed_retries,)
                     lane_order += (
                         "CASE WHEN t.signal_id=ANY(%s::uuid[]) AND t.attempts=0 "
                         "THEN 0 ELSE 1 END,"

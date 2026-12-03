@@ -288,7 +288,7 @@ _BATCH_METRIC_BOUNDS = {
     ),
     "processed": 100,
     "hot_discovery_rounds": 4,
-    "hot_discovery_scanned": 800,
+    "hot_discovery_scanned": 1200,
 }
 _JOB_METRIC_BOUNDS = dict.fromkeys(
     ("elapsed_ms", "maintenance_ms", "scan_ms", "entry_ms", "dispatch_ms"), 3600000
@@ -428,6 +428,32 @@ def _batch_diagnostic(result, source):
             else "UNKNOWN",
             "processed": min(100, len(signals)) if type(signals) is dict else 0,
             "metrics": _bounded_metrics(result.get("metrics"), _BATCH_METRIC_BOUNDS),
+            "queue_paths": {
+                key: value if type(value) is str and value in allowed else "UNKNOWN"
+                for key, allowed in (
+                    (
+                        "live_hint_status",
+                        {
+                            "READY",
+                            "DISABLED",
+                            "LIVE_TASK_HINTS_SCHEMA_UNAVAILABLE",
+                            "LIVE_TASK_HINTS_TRIGGER_INVALID",
+                            "LIVE_TASK_HINTS_INDEX_INVALID",
+                            "LIVE_TASK_HINTS_QUERY_UNAVAILABLE",
+                        },
+                    ),
+                    (
+                        "recent_discovery_status",
+                        {
+                            "BOUNDED_ARRIVAL_HEAD",
+                            "DISABLED",
+                            "FALLBACK_RECENT_INDEX_UNAVAILABLE",
+                            "FALLBACK_RECENT_READ_UNAVAILABLE",
+                        },
+                    ),
+                )
+                if (value := details.get(key)) is not None
+            },
             "wait_counts": [
                 {
                     "stage": "CANDIDATE",
@@ -446,6 +472,43 @@ def _batch_diagnostic(result, source):
         }
         print(json.dumps(payload, separators=(",", ":")), flush=True)
     except Exception:  # noqa: BLE001,S110 - neither malformed diagnostics nor stdout may stop dispatch
+        pass
+
+
+def _dispatch_diagnostic(outcomes):
+    """Explain bounded dispatch waits without leaking order/account identity."""
+    try:
+        if type(outcomes) is not dict or not outcomes:
+            return
+        allowed = {
+            "ACKNOWLEDGED",
+            "FILLED",
+            "PARTIALLY_FILLED",
+            "REJECTED",
+            "CANCELLED",
+            "DENIED",
+            "RACE_LOST",
+            "UNKNOWN",
+            "PREPARED",
+            "DEFERRED_ACCOUNT_PROTOCOL_BUSY",
+            "RECONCILIATION_REQUIRED",
+        }
+        counts = Counter(
+            value if type(value) is str and value in allowed else "UNKNOWN"
+            for value in list(outcomes.values())[:10]
+        )
+        print(
+            json.dumps(
+                {
+                    "component": "typed-entry-dispatch",
+                    "outcome_counts": dict(counts),
+                    "truncated": len(outcomes) > 10,
+                },
+                separators=(",", ":"),
+            ),
+            flush=True,
+        )
+    except Exception:  # noqa: BLE001,S110 - diagnostic failure cannot change dispatch
         pass
 
 
@@ -587,6 +650,9 @@ def _dispatch_runtime(
     portfolio = ManagedPortfolio(connect, request, scope=scope, clock_ms=_clock)
     submit = GuardedOpeningSubmit(
         write,
+        # Dedicated session ownership must not hold an entry transaction
+        # across venue I/O. Business writes still use the fenced write port.
+        lock_connect=connect,
         readiness=TestnetVenueReadiness(
             request, scope=scope, clock_ms=_clock, portfolio=portfolio
         ),
@@ -920,6 +986,7 @@ def _run_connected_typed_runtime_job(stop, config, source, metrics, connect):
                     if outcome == "PREPARED"
                 ),
             )
+        _dispatch_diagnostic(dispatched)
         if any(
             outcome not in {"ACKNOWLEDGED", "FILLED", "PARTIALLY_FILLED"}
             for outcome in dispatched.values()

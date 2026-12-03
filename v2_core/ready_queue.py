@@ -102,16 +102,85 @@ def _live_head(conn, *, source, environment, now, size):
     ).fetchall()
 
 
-def bounded_discovery_page(conn, *, consumer, source, environment, now, size=100):
+RECENT_DISCOVERY_SQL = """WITH recent AS MATERIALIZED (
+    SELECT environment,source,signal_id,snapshot FROM v2_inbound_signals
+    WHERE (environment,source)>=(%s,%s)
+    ORDER BY environment,source,received_at DESC LIMIT %s)
+SELECT signal_id FROM recent WHERE environment=%s AND source=%s
+AND (snapshot->>'expires_at_ms')::bigint>%s"""
+
+
+def _recent_discovery(conn, *, source, environment, now, size):
+    """A bounded arrival head, not a claim about transaction commit order."""
+    try:
+        with conn.transaction():
+            indexed = conn.execute(
+                "SELECT EXISTS(SELECT FROM pg_index i "
+                "JOIN pg_class idx ON idx.oid=i.indexrelid "
+                "JOIN pg_am am ON am.oid=idx.relam WHERE "
+                "i.indexrelid=to_regclass('v2_market_signal_demand') "
+                "AND i.indrelid='v2_inbound_signals'::regclass "
+                "AND i.indisvalid AND i.indisready AND i.indislive "
+                "AND i.indpred IS NULL AND i.indexprs IS NULL AND am.amname='btree' "
+                "AND i.indnkeyatts=3 AND i.indnatts=3 "
+                "AND i.indoption[0]=0 AND i.indoption[1]=0 AND i.indoption[2]=3 "
+                "AND NOT EXISTS(SELECT FROM unnest(i.indclass::oid[]) op(oid) "
+                "JOIN pg_opclass cl ON cl.oid=op.oid WHERE NOT cl.opcdefault) "
+                "AND NOT EXISTS(SELECT FROM "
+                "unnest(i.indkey::smallint[],i.indcollation::oid[]) k(attnum,collation_oid) "
+                "JOIN pg_attribute at ON at.attrelid=i.indrelid AND at.attnum=k.attnum "
+                "WHERE k.collation_oid<>at.attcollation) "
+                "AND ARRAY(SELECT a.attname::text FROM unnest(i.indkey::smallint[]) "
+                "WITH ORDINALITY k(n,ord) JOIN pg_attribute a "
+                "ON a.attrelid=i.indrelid AND a.attnum=k.n "
+                "WHERE k.ord<=3 ORDER BY k.ord)="
+                "ARRAY['environment','source','received_at'])"
+            ).fetchone()
+            if indexed != (True,):
+                return [], "FALLBACK_RECENT_INDEX_UNAVAILABLE"
+            # Materialize the physical limit before checking TTL; an idle
+            # source must not walk its whole expired history to find 100 live.
+            # Full ordered-prefix seek avoids a cold-statistics equality plan
+            # that sorts a large historical scan. A successor from another
+            # scope is discarded after the physical limit, never authorized.
+            rows = conn.execute(
+                RECENT_DISCOVERY_SQL,
+                (environment, source, size, environment, source, now),
+            ).fetchall()
+            return rows, "BOUNDED_ARRIVAL_HEAD"
+    except Error:
+        return [], "FALLBACK_RECENT_READ_UNAVAILABLE"
+
+
+def bounded_discovery_page(
+    conn,
+    *,
+    consumer,
+    source,
+    environment,
+    now,
+    size=100,
+    include_recent=False,
+    diagnostics=None,
+):
     """Read a rotating page plus the current head before bounded task probes.
 
     A late commit behind the cursor must not wait a full rotation of the live
     set. Revisit its earliest valid prefix each time, retaining rotation for
     fairness beyond that prefix. Each physical read is bounded by size; their
-    deduplicated union is at most 2*size. Only the rotating page advances the
-    cursor. All returned identities and this checkpoint must commit together.
+    deduplicated union is at most 2*size (3*size with the optional recent arrival
+    head). Arrival timestamps are not commit order and are not a completeness
+    proof. Only the rotating page advances the cursor. All returned identities
+    and this checkpoint must commit together.
     """
-    if type(size) is not int or not 1 <= size <= 200 or type(now) is not int or now < 0:
+    if (
+        type(size) is not int
+        or not 1 <= size <= 200
+        or type(now) is not int
+        or now < 0
+        or type(include_recent) is not bool
+        or (diagnostics is not None and type(diagnostics) is not dict)
+    ):
         raise ValueError("BOUNDED_DISCOVERY_PAGE_REQUIRED")
     key = (consumer, source, environment)
     conn.execute(
@@ -148,7 +217,18 @@ def bounded_discovery_page(conn, *, consumer, source, environment, now, size=100
         "updated_at=clock_timestamp() WHERE (consumer,source,environment)=(%s,%s,%s)",
         (*next_cursor, *key),
     )
-    return list(dict.fromkeys(row[0] for row in rows + head))
+    recent, recent_status = (
+        _recent_discovery(
+            conn, source=source, environment=environment, now=now, size=size
+        )
+        if include_recent
+        else ([], "DISABLED")
+    )
+    if diagnostics is not None:
+        diagnostics.update(
+            recent_discovery_status=recent_status, recent_discovered=len(recent)
+        )
+    return list(dict.fromkeys(row[0] for row in rows + head + recent))
 
 
 def checkpoint_claim_live(conn, *, consumer, source, environment, cursor):
@@ -210,6 +290,7 @@ def bounded_claim_page(
     size=100,
     advance_live=True,
     live_scan_after=None,
+    include_hints=False,
 ):
     """Two independent seek windows; cursors are hints, never task authority.
 
@@ -230,6 +311,7 @@ def bounded_claim_page(
         or type(now) is not int
         or now < 0
         or type(advance_live) is not bool
+        or type(include_hints) is not bool
         or (
             live_scan_after is not None
             and (
@@ -327,7 +409,23 @@ def bounded_claim_page(
         ),
     )
     head_ids = [row[0] for row in head]
-    live_ids = list(dict.fromkeys(rotating_ids + head_ids))
+    hints = {"first_ids": [], "market_retry_ids": [], "status": "DISABLED"}
+    if include_hints:
+        from v2_core.live_task_hints import live_task_hints_page
+
+        hints = live_task_hints_page(
+            conn,
+            consumer=consumer,
+            source=source,
+            environment=environment,
+            now=now,
+            size=min(size, 100),
+        )
+    live_ids = list(
+        dict.fromkeys(
+            rotating_ids + head_ids + hints["first_ids"] + hints["market_retry_ids"]
+        )
+    )
     history_ids = [row[0] for row in history]
     return {
         "signal_ids": list(dict.fromkeys(live_ids + history_ids)),
@@ -336,6 +434,9 @@ def bounded_claim_page(
         "live_ids": live_ids,
         "live_head_ids": head_ids,
         "live_rotating_ids": rotating_ids,
+        "live_first_ids": hints["first_ids"],
+        "live_market_retry_ids": hints["market_retry_ids"],
+        "live_hint_status": hints["status"],
         "history_ids": history_ids,
         "live_positions": {str(row[0]): (row[1], row[0]) for row in live},
         "live_tail": next_live,

@@ -23,4 +23,4 @@ CREATE TABLE v2_market_demands (
  symbol text NOT NULL, expires_at_ms bigint NOT NULL,
  PRIMARY KEY(environment,symbol)
 );
-CREATE INDEX v2_market_signal_demand ON v2_inbound_signals(environment,source,received_at DESC);
+CREATE INDEX IF NOT EXISTS v2_market_signal_demand ON v2_inbound_signals(environment,source,received_at DESC);

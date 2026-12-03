@@ -336,6 +336,9 @@ def run_entry_work(
             # Explicit typed-only bounded claim windows; legacy schedulers keep
             # their original ordering and projection/recovery contract.
             queue.bounded_claims = True
+            # Indexed live sets survive late commits behind either seek
+            # cursor. They are hints only; canonical claim/fences remain final.
+            queue.live_task_hints = True
             # Explicit typed-runtime subscription; generic callers retain their
             # original discovery/recovery contract. Hot discovery already uses
             # the stricter current expiry boundary, so is unchanged.

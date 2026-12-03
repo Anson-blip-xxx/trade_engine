@@ -429,3 +429,106 @@ XAN/XRP/币安人生的需求兑现曾分别为3.978/4.992/4.568秒，但原信�
 latecommit/忙head回绕、原中段缺口、事务回滚、精确PK查询及预期拒绝分类。
 生产源码与上述33文件回归相同，仅测试预期修正；72项与1303项有重叠，
 不相加为独立测试数量，也不把相关回归称为全仓库全量或实盘成交验收。
+
+## adb2b19 发布验收
+
+代码已推送feature/v2-architecture；发布包
+`/opt/trade-engine-v2/releases/claim-prefix-adb2b19-20261203`。
+同配置generation19→20 DRAINING；未决OPEN为空，两个既有仓位及原生
+止损经签名只读核验未变。旧控制器MainPID=0且cgroup消失后原子切换，
+新PID3222086/NRestarts=0；管理CURRENT后generation21 ACTIVE，正常请求
+route45，经过源worker退出/coverage校验后约10:21实际45 ACTIVE/blockers=[]。
+期间旧epoch的管理保护被新epoch fence拒绝，没有绕过fence或删除保护。
+新epoch完成的管理周期连续CLEAR，recovery/protection/exits均CLEAR；
+再次签名只读确认QNT/RESOLV原仓位及原STOP_MARKET未变，普通挂单为空。
+market PID365182、dashboard PID2685709未变，overview HTTP200/338ms。
+10:22尚无新自然INTENT，不能称为新的成交验收。
+
+独立fresh-cohort自10:21:02.497开始，固定捕获3分钟并追踪至expiry；
+所有漏项保留分母，启动阶段不能作为删除样本的理由。quant新15分钟窗口
+另外固定20条（10个行情陈旧、10个未尝试）追踪至10:30，不混合成新到S3
+覆盖率。现场结果结束后补记，未以进程存活或测试通过代替消费验收。
+
+该轮验收未通过：新到S3非END 398条中379条在expiry前观察到尝试（95.23%），
+18条始终attempt0，1条首次观察到尝试已过期、准确时点未知。18条有效剩余
+21.49–41.80秒，11条超过30秒，不能删去这些分母。17条属于后提交到旧游标
+后方：如10:21:48初见rank81/82/87且cursor89，5秒内任务已建且尚余36.7秒，
+随后新小UUID将它们推到rank103/104/109、游标继续150→207，直至过期未尝试。
+UUID来自uuid5而非提交序列；连续前缀修复了已知缺口，却不能证明未来不会
+提交到此前越过的位置。当前窗口固定20个quant机会也未通过：20条首次
+尝试、3条NO_SETUP_VOLUME、17条CANDLE_ARCHIVE_STALE且attempt1到期；后者
+全部在expiry前至少出现一次真实CH分钟归档新鲜窗口，仍未得到及时重试。
+
+下一候选增加非权威task hint（source/environment/expiry），由触发器从
+immutable inbox恢复，建立attempt0与行情陈旧重试两个partial index。每页
+各最多100个有效身份、不依赖高水位游标；最终仍走原canonical租约、due、
+source、expiry、fence与风控校验。旧NULL任务走原fallback，不全表回填。
+补充物理LIMIT100后再过滤TTL的recent-arrival原始信号发现，received_at
+不是commit order，不把此head视为完整性证明。单批最多4轮、发现并集最多
+1200个（每轮3×100），领取并集最多500个（旧live200+hint200+history100）。
+索引/触发器能力缺失或读取异常必须在日志显示明确fallback，不报健康空队列。
+在线仅短锁additive DDL与分开CONCURRENTLY建索引；不在线运行普通建索引。
+
+该候选隔离QA过程保留失败证据：初版catalog能力SQL使用保留字collation作
+别名导致降级，真实PG测试识别后改为collation_oid；冷统计测试又发现等值
+scope过滤可选旧索引+Sort，未采用临时ANALYZE掩盖。两个hint查询改为完整
+索引键tuple successor seek，物理LIMIT100后再精确scope过滤；recent-arrival
+同样采用完整(environment,source,received_at DESC)索引顺序及后置scope检查。
+即使没有目标scope，后继scope也不能被当作其任务。首次recent原子回滚测试
+发现独立调用_discover_hot缺少diagnostics初始化，已在scheduler构造时初始化。
+随后六文件目标隔离PG **144 passed / 55.76秒**
+（`/tmp/v2-data-qa.mIZgeR`，临时数据库已回收），含两个2万历史coldstats、
+arrival coldstats、latecommit、重试/历史份额、due/lease/future/expiry/stop/
+prepared/budget、触发器与索引异常降级、queue维护与脱敏诊断。
+下一轮补明确retry结果的外层排序（最多100行）后再做相关集成回归，未发布。
+
+10:49在线additive DDL在1秒lock_timeout/10秒statement_timeout内提交，旧
+运行代码兼容，未回填历史。首个CONCURRENTLY索引扫描完成后因等待旧事务
+超过5秒lock_timeout取消，遗留的是本次新建invalid index（72kB），不是成功。
+核验名称/owner/目标表/定义/invalid后只DROP该新索引，交易数据未删除；保留
+定义并重建。并发建索引的等待预算改60秒（与表DDL的1秒短锁分开），两个
+新索引随后均valid+ready，约80kB/16kB。没有停PG或杀业务事务。
+线上只读能力检查三source均READY；S3 first63条query实测0.219ms/67blocks，
+S3 retry空页0.035ms/2blocks，内层Limit直接IndexOnlyScan新partialindex；
+quant当时可见48条行情重试hint。此时旧执行代码仍adb2b19，不将索引可用
+或hint可见等同新调度路径已经部署或已消费。
+
+索引/调度37文件回归 **1394 passed / 523.09秒**
+（`/tmp/v2-data-qa.ZnzaTw`，QA数据库已回收）。其进程已收集的是账户lease
+改动之前的runner/runtime模块，不把此结果算作后续派单改动的验证。
+
+额外真实派单证据：10:30:17.633 LQTY自然INTENT，18.306 SUBMITTING，
+18.319 REJECTED；固定evidence为ACCOUNT_LOCK/ACCOUNT_PROTOCOL_BUSY、
+submission_sent=false。原实现先提交SUBMITTING再尝试账户protocol锁，
+短暂锁忙被折叠成终态REJECTED/ABORTED，原身份不再重试。此为确定未发送
+的资源竞争丢单，不是策略NO_SETUP；没有历史证据证明当时具体锁持有者，
+也不能凭单笔概括全部拒单。
+
+修复：具体GuardedOpeningSubmit提供真实PG账户锁context，runner在提交CAS
+之前取得。忙时DEFERRED_ACCOUNT_PROTOCOL_BUSY，保持原PREPARED/version/
+receipt/TTL，下一次仍复核risk/reference/fence及原始期限。获锁后只能使用
+绑定该order/scope的单次callable，退出失效，不使用skip_lock/contextvar。
+锁连接使用raw/job-local factory，业务写入仍使用fenced write；不持业务
+事务跨网络。POST或解锁不确定保持UNKNOWN并只对账；精确SubmissionNotSent
+即使伴随解锁失败也保留确定未发送语义，不能声称全部解锁失败均UNKNOWN。
+不复活LQTY或任何历史REJECTED，CLOSE及legacy直接call语义保留。
+
+账户lease首轮PG 20 passed/1 failed，失败是TTL测试先被陈旧reference挡住，
+并未证明原decision expiry；修正fixture同时提供新鲜reference/inventory，
+要求确实persist ENTRY_DECISION_EXPIRED，未延长期限或放宽断言。
+旧busy测试的预期从终态拒绝改为零CAS/event且原snapshot不变；获取锁异常
+也必须在CAS前脱敏抛出且不发单。后续七文件PG **173 passed / 38.91秒**
+（`/tmp/v2-data-qa.0QMiHS`，QA数据库已回收），包含真实锁忙后同身份成功、
+四连接pool、精确到期、绑定callable、commit/fence失败、发送/解锁不确定性、
+双故障确定未发送、CLOSE、typed优先派单与脱敏日志。
+当前40文件执行相关最终回归尚在运行，未发布该候选；这些测试数量有重叠，
+不相加作为独立用例数量，不宣称全仓库或真实成交验收。
+
+11:06最终40文件回归结束：**1463 passed / 526.82秒**
+（`/tmp/v2-data-qa.4bnx5k`，QA数据库已回收）。此轮包含最终hint、arrival、
+lease及runtime集成源码；ruff和git diff --check通过。该结果是相关回归，
+不是全仓库或自然成交证明。独立生产只读EXPLAIN检查原raw路径：S3 head
+86行/0.290ms/80blocks、TV空页0.047ms/4blocks、quant有效cursor rotating
+100行/1.147ms/106blocks，均Limit→typed_history_seek IndexScan，无Sort/
+SeqScan；未证明该路径当前退化，不扩大本次修复。开始受控发布并随后另做
+完整固定新到样本验收；所有短TTL及启动阶段漏项保留在分母。

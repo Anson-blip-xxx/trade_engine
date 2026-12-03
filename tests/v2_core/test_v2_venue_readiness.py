@@ -315,24 +315,22 @@ def test_pg_registration_failure_prevents_submission(case, monkeypatch):
 
 def test_account_lock_prevents_submission(database, case):
     data, order, _, _, runner, sent = case
+    before = runner.snapshot(order)
     with database() as conn:
         conn.execute(
             "SELECT pg_advisory_lock(hashtextextended(%s,0))",
             ("testnet-protocol-account:" + SCOPE.key,),
         )
         conn.commit()
-        assert runner.dispatch(order) == "REJECTED"
+        assert runner.dispatch(order) == "DEFERRED_ACCOUNT_PROTOCOL_BUSY"
     assert not sent
+    assert runner.snapshot(order) == before
     with data._connect() as conn:
         proof = conn.execute(
             "SELECT evidence FROM v2_order_events WHERE order_id=%s AND status='REJECTED'",
             (order,),
-        ).fetchone()[0]
-    assert proof == {
-        "reason": "VENUE_READINESS_BLOCKED",
-        "submission_sent": False,
-        "pre_submit": {"stage": "ACCOUNT_LOCK", "code": "ACCOUNT_PROTOCOL_BUSY"},
-    }
+        ).fetchone()
+    assert proof is None
 
 
 def test_expiry_after_pg_proof_prevents_submission(case):

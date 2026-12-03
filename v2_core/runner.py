@@ -158,56 +158,76 @@ class ExecutionRunner:
             else None
         )
         from v2_core.account_risk import AccountRiskDenied
+        from v2_core.venue_readiness import GuardedOpeningSubmit
 
-        # If transaction commit raises, this function exits before exchange I/O.
+        # Only the concrete guarded port can provide an account-owned callable.
+        # No duck-typed permit or caller-controlled skip-lock flag exists.
+        lease = (
+            self.submit.prepared_dispatch_lease(deepcopy(before))
+            if isinstance(self.submit, GuardedOpeningSubmit)
+            else nullcontext(self.submit)
+        )
+        permitted = False
         try:
-            permitted = self.orders.transition(
-                order_id,
-                expected_version=before["version"],
-                status="SUBMITTING",
-                risk_reference=reference,
-                require_account_risk=self.risk_reference is not None,
-                evidence={
-                    "reason": "durable dispatch",
-                    "risk": {
-                        "allowed": True,
-                        "reason": verdict.reason
-                        if isinstance(verdict, RiskVerdict)
-                        else "injected policy allowed",
-                        "evidence": (verdict.evidence or {})
-                        if isinstance(verdict, RiskVerdict)
-                        else {},
-                    },
-                },
-            )
-        except AccountRiskDenied as exc:
-            cancelled = self.orders.transition(
-                order_id,
-                expected_version=before["version"],
-                status="CANCELLED",
-                evidence={
-                    "reason": "account risk denied",
-                    "account_risk_code": str(exc),
-                    "account_risk_evidence": exc.evidence,
-                },
-            )
-            return "DENIED" if cancelled else "RACE_LOST"
-        if not permitted:
-            return "RACE_LOST"
-        try:
-            if reduce_only_check is not None:
+            with lease as submit:
+                if submit is None:
+                    # A later job may retry this same PREPARED identity, after
+                    # every original risk/freshness/fence check. Nothing sent.
+                    return "DEFERRED_ACCOUNT_PROTOCOL_BUSY"
+                # A failed/unknown commit acknowledgement exits before any POST.
                 try:
-                    if reduce_only_check(deepcopy(before)) is not True:
-                        raise ValueError("reduction not revalidated")
-                except Exception:  # noqa: BLE001 - no submit has occurred; fixed diagnostic only
-                    raise SubmissionNotSent("REDUCE_ONLY_REVALIDATION_FAILED") from None
-            with (
-                reduction_fence(before, reduce_only_check)
-                if reduce_only_check is not None
-                else nullcontext()
-            ):
-                observation = self.submit(deepcopy(before))
+                    permitted = self.orders.transition(
+                        order_id,
+                        expected_version=before["version"],
+                        status="SUBMITTING",
+                        risk_reference=reference,
+                        require_account_risk=self.risk_reference is not None,
+                        evidence={
+                            "reason": "durable dispatch",
+                            "risk": {
+                                "allowed": True,
+                                "reason": verdict.reason
+                                if isinstance(verdict, RiskVerdict)
+                                else "injected policy allowed",
+                                "evidence": (verdict.evidence or {})
+                                if isinstance(verdict, RiskVerdict)
+                                else {},
+                            },
+                        },
+                    )
+                except AccountRiskDenied as exc:
+                    cancelled = self.orders.transition(
+                        order_id,
+                        expected_version=before["version"],
+                        status="CANCELLED",
+                        evidence={
+                            "reason": "account risk denied",
+                            "account_risk_code": str(exc),
+                            "account_risk_evidence": exc.evidence,
+                        },
+                    )
+                    return "DENIED" if cancelled else "RACE_LOST"
+                if not permitted:
+                    return "RACE_LOST"
+                if reduce_only_check is not None:
+                    try:
+                        if reduce_only_check(deepcopy(before)) is not True:
+                            raise ValueError("reduction not revalidated")
+                    except Exception:  # noqa: BLE001 - no submit has occurred; fixed diagnostic only
+                        raise SubmissionNotSent(
+                            "REDUCE_ONLY_REVALIDATION_FAILED"
+                        ) from None
+                with (
+                    reduction_fence(before, reduce_only_check)
+                    if reduce_only_check is not None
+                    else nullcontext()
+                ):
+                    observation = submit(deepcopy(before))
+            # Applying ACK/FILLED below is allowed only after lock release was
+            # acknowledged. A release failure after POST stays UNKNOWN.
         except SubmissionNotSent as exc:
+            if not permitted:
+                raise
             applied = self.orders.transition(
                 order_id,
                 expected_version=before["version"] + 1,
@@ -219,7 +239,9 @@ class ExecutionRunner:
                 },
             )
             return "REJECTED" if applied else "RACE_LOST"
-        except Exception as exc:  # noqa: BLE001 - transport may have accepted the order
+        except Exception as exc:
+            if not permitted:
+                raise
             evidence = {"reason": "submission response unavailable"}
             if isinstance(exc, ExchangeTransportError):
                 evidence["transport"] = exc.diagnostic_evidence()

@@ -224,6 +224,7 @@ def test_batch_summary_distinguishes_no_setup_data_and_failures(capsys):
     "rounds,scanned,expected",
     [
         (4, 800, {"hot_discovery_rounds": 4, "hot_discovery_scanned": 800}),
+        (4, 1200, {"hot_discovery_rounds": 4, "hot_discovery_scanned": 1200}),
         (99, 9999, {}),
     ],
 )
@@ -257,6 +258,63 @@ def test_hot_discovery_failure_remains_visible_without_driver_details(
         {"stage": "HOT_DISCOVERY", "reason": "ENTRY_UNAVAILABLE", "count": 1}
     ]
     assert json.loads(output)["metrics"] == expected
+
+
+@pytest.mark.parametrize(
+    "hint,recent",
+    [
+        ("READY", "BOUNDED_ARRIVAL_HEAD"),
+        ("LIVE_TASK_HINTS_INDEX_INVALID", "FALLBACK_RECENT_INDEX_UNAVAILABLE"),
+        ("LIVE_TASK_HINTS_QUERY_UNAVAILABLE", "FALLBACK_RECENT_READ_UNAVAILABLE"),
+        ("private-secret", {"dsn": "private-secret"}),
+    ],
+)
+def test_live_queue_paths_expose_fallback_without_sensitive_details(
+    capsys, hint, recent
+):
+    runtime._batch_diagnostic(
+        {
+            "status": "COMPLETED",
+            "signals": {},
+            "diagnostics": {
+                "live_hint_status": hint,
+                "recent_discovery_status": recent,
+            },
+        },
+        "s3",
+    )
+    output = capsys.readouterr().out
+    assert "private-secret" not in output
+    assert json.loads(output)["queue_paths"] == {
+        "live_hint_status": "UNKNOWN" if hint == "private-secret" else hint,
+        "recent_discovery_status": "UNKNOWN" if type(recent) is not str else recent,
+    }
+
+
+def test_dispatch_wait_diagnostic_keeps_busy_visible_without_identity(capsys):
+    runtime._dispatch_diagnostic(
+        {
+            "private-account-order": "DEFERRED_ACCOUNT_PROTOCOL_BUSY",
+            "private-second": {"dsn": "private-secret"},
+            "private-third": "FILLED",
+        }
+    )
+    output = capsys.readouterr().out
+    assert "private" not in output
+    assert json.loads(output) == {
+        "component": "typed-entry-dispatch",
+        "outcome_counts": {
+            "DEFERRED_ACCOUNT_PROTOCOL_BUSY": 1,
+            "UNKNOWN": 1,
+            "FILLED": 1,
+        },
+        "truncated": False,
+    }
+    runtime._dispatch_diagnostic({str(i): "PRIVATE_ERROR" for i in range(11)})
+    bounded = json.loads(capsys.readouterr().out)
+    assert bounded["truncated"] is True and bounded["outcome_counts"] == {"UNKNOWN": 10}
+    runtime._dispatch_diagnostic({})
+    assert capsys.readouterr().out == ""
 
 
 def test_batch_summary_bounds_and_sanitizes_unknown_payload(capsys):

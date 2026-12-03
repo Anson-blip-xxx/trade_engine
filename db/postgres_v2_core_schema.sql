@@ -417,6 +417,8 @@ CREATE TABLE v2_inbound_signals (
 CREATE INDEX v2_signals_live_discovery
 ON v2_inbound_signals(source,environment,((snapshot->>'expires_at_ms')::bigint))
 INCLUDE(signal_id);
+CREATE INDEX v2_market_signal_demand
+ON v2_inbound_signals(environment,source,received_at DESC);
 CREATE TRIGGER v2_signals_immutable BEFORE UPDATE OR DELETE ON v2_inbound_signals
 FOR EACH ROW EXECUTE FUNCTION v2_reject_mutation();
 CREATE TABLE v2_signal_receipts (
@@ -479,6 +481,53 @@ CREATE TABLE v2_strategy_tasks (
 );
 CREATE INDEX v2_strategy_tasks_due ON v2_strategy_tasks(consumer,next_attempt_at,signal_id)
 WHERE completed_at IS NULL;
+-- Current never-attempted / requested-market task sets. These copied metadata
+-- fields are only candidate hints; canonical signal/task checks remain required.
+ALTER TABLE v2_strategy_tasks
+    ADD COLUMN IF NOT EXISTS queue_source TEXT,
+    ADD COLUMN IF NOT EXISTS queue_environment TEXT,
+    ADD COLUMN IF NOT EXISTS queue_expiry_ms BIGINT;
+
+DO $live_task_hints$
+DECLARE ns text := current_schema();
+BEGIN
+EXECUTE format($ddl$
+CREATE OR REPLACE FUNCTION %1$I.v2_strategy_live_hint_sync_row() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,%1$I,pg_temp AS $fn$
+BEGIN
+    IF TG_OP='INSERT' OR NEW.queue_source IS NULL OR NEW.queue_environment IS NULL
+       OR NEW.queue_expiry_ms IS NULL
+       OR (NEW.signal_id,NEW.queue_source,NEW.queue_environment,NEW.queue_expiry_ms)
+          IS DISTINCT FROM
+          (OLD.signal_id,OLD.queue_source,OLD.queue_environment,OLD.queue_expiry_ms) THEN
+        -- Immutable source facts, not caller hints. Malformed/oversized expiry
+        -- gets no fast-lane hint; this advisory trigger adds no new admission
+        -- authority or restriction to historical/non-normalized signal rows.
+        SELECT s.source,s.environment,
+            CASE WHEN s.snapshot->>'expires_at_ms' ~ '^[0-9]{1,18}$'
+                 THEN (s.snapshot->>'expires_at_ms')::bigint ELSE NULL END
+        INTO NEW.queue_source,NEW.queue_environment,NEW.queue_expiry_ms
+        FROM v2_inbound_signals s WHERE s.signal_id=NEW.signal_id;
+    END IF;
+    RETURN NEW;
+END;
+$fn$;
+$ddl$,ns);
+IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='v2_strategy_tasks'::regclass
+               AND tgname='v2_strategy_live_hint_sync' AND NOT tgisinternal) THEN
+    EXECUTE 'CREATE TRIGGER v2_strategy_live_hint_sync BEFORE INSERT OR UPDATE
+             ON v2_strategy_tasks FOR EACH ROW EXECUTE FUNCTION v2_strategy_live_hint_sync_row()';
+END IF;
+EXECUTE 'ALTER TABLE v2_strategy_tasks ENABLE ALWAYS TRIGGER v2_strategy_live_hint_sync';
+END;
+$live_task_hints$;
+CREATE INDEX IF NOT EXISTS v2_strategy_tasks_live_first
+ON v2_strategy_tasks(consumer,queue_source,queue_environment,queue_expiry_ms,signal_id)
+WHERE completed_at IS NULL AND attempts=0 AND queue_expiry_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS v2_strategy_tasks_live_market_retry
+ON v2_strategy_tasks(consumer,queue_source,queue_environment,queue_expiry_ms,next_attempt_at,signal_id)
+WHERE completed_at IS NULL AND attempts>0 AND queue_expiry_ms IS NOT NULL
+AND error_code IN ('CANDLE_ARCHIVE_STALE','CANDLE_HISTORY_INCOMPLETE');
 -- Additive ready projection. Keep canonical task history, decisions, receipts
 -- and leases intact. Apply this DDL in a short-lock transaction, then backfill
 -- in separate bounded transactions; enable only after exact set validation.

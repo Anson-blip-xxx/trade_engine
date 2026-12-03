@@ -101,9 +101,7 @@ def opening(monkeypatch):
     return module, gate, runner, order, calls, events
 
 
-def test_protocol_busy_is_exact_redacted_rejection_before_any_callback(
-    opening, monkeypatch
-):
+def test_protocol_busy_is_exact_redacted_wait_before_any_callback(opening, monkeypatch):
     module, _, runner, order, calls, events = opening
 
     @contextmanager
@@ -111,14 +109,11 @@ def test_protocol_busy_is_exact_redacted_rejection_before_any_callback(
         yield False
 
     monkeypatch.setattr(module, "session_advisory_lock", busy)
-    assert runner.dispatch(order["order_id"]) == "REJECTED"
+    assert runner.dispatch(order["order_id"]) == "DEFERRED_ACCOUNT_PROTOCOL_BUSY"
     assert calls == []
-    assert [event["status"] for event in events] == ["SUBMITTING", "REJECTED"]
-    assert events[-1]["evidence"] == {
-        "reason": "VENUE_READINESS_BLOCKED",
-        "submission_sent": False,
-        "pre_submit": {"stage": "ACCOUNT_LOCK", "code": "ACCOUNT_PROTOCOL_BUSY"},
-    }
+    # Lock contention has no submission CAS/event; the original PREPARED
+    # identity and deadline remain available to a subsequent dispatch.
+    assert events == []
 
 
 @pytest.mark.parametrize(
@@ -161,6 +156,15 @@ def test_pre_submit_stages_are_fixed_and_never_capture_exception_text(
             }[stage],
             fail,
         )
+    if stage == "ACCOUNT_LOCK":
+        with pytest.raises(SubmissionNotSent) as failure:
+            runner.dispatch(order["order_id"])
+        assert failure.value.diagnostic_evidence() == {
+            "pre_submit": {"stage": stage, "code": "PRE_SUBMIT_FAILED"},
+        }
+        assert "secret" not in str(failure.value)
+        assert calls == events == []
+        return
     assert runner.dispatch(order["order_id"]) == "REJECTED"
     assert "submit" not in calls
     assert events[-1]["evidence"] == {
