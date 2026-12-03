@@ -5,9 +5,10 @@ typed gate and request wrappers are constructed without calling external I/O.
 """
 
 import json
+import pickle
 import threading
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import FrozenInstanceError, asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -43,6 +44,49 @@ def configuration(enabled=False):
         (PLAN_SCHEMA,),
     )
     return module.StrategyJobConfig(entry, entries_enabled=enabled)
+
+
+def test_release_source_dropin_is_work_capacity_not_trading_permission(monkeypatch):
+    folder = Path(__file__).resolve().parents[2] / "deploy/v2-testnet"
+    assert (
+        "EnvironmentFile=/etc/trade-engine-v2/typed-source-capacity.env"
+        in (folder / "typed-source-capacity-20261203.conf").read_text().splitlines()
+    )
+    values = {}
+    for line in (
+        (folder / "typed-source-capacity-20261203.env").read_text().splitlines()
+    ):
+        if line.startswith("V2_"):
+            key, value = line.split("=", 1)
+            values[key] = value
+    assert set(values) == {
+        "V2_TYPED_QUANT_BATCH_LIMIT",
+        "V2_TYPED_QUANT_BATCH_BUDGET_MS",
+        "V2_TYPED_TV_BATCH_LIMIT",
+        "V2_TYPED_TV_BATCH_BUDGET_MS",
+        "V2_TYPED_S3_BATCH_LIMIT",
+        "V2_TYPED_S3_BATCH_BUDGET_MS",
+        "V2_ENTRY_IDLE_MS",
+    }
+    binding = configuration().entry.binding
+    monkeypatch.setattr(managed, "scope_for", lambda *_: binding.scope)
+    ports = module.typed_entry_ports_for(
+        binding.tenant_id,
+        {
+            "target_registry": binding.registry_id,
+            "binding_version": binding.binding_version,
+            "epoch": binding.epoch,
+            "worker_token": binding.worker_token,
+        },
+        values,
+    )
+    assert ports.job_args[0].entries_enabled is False
+    assert ports.job_args[0].source_batches == (
+        ("quant", 20, 4000),
+        ("tv_bridge", 16, 4000),
+        ("s3", 100, 25000),
+    )
+    assert values["V2_ENTRY_IDLE_MS"] == "100"
 
 
 class Rows:
@@ -277,7 +321,7 @@ def job_case(monkeypatch):
 
     def dispatch(connect, **kwargs):
         assert kwargs["runtime"] is value.runtime
-        assert kwargs["config"] == config
+        assert kwargs["config"] == value.config
         assert kwargs["limit"] == 1
         db.events.append("DISPATCH")
         return value.dispatch_results
@@ -318,8 +362,14 @@ def job_case(monkeypatch):
 
 
 @pytest.mark.parametrize("source", ["quant", "tv_bridge", "s3"])
-def test_disabled_job_never_reads_keys_or_market_client(job_case, monkeypatch, source):
+@pytest.mark.parametrize("configured", [False, True])
+def test_disabled_job_never_reads_keys_or_market_client(
+    job_case, monkeypatch, source, configured
+):
     value = job_case
+    value.config = replace(
+        value.config, source_batches=SOURCE_BATCHES if configured else ()
+    )
     monkeypatch.setattr(managed, "private_for", forbidden)
     monkeypatch.setattr(module, "_market_client", forbidden)
     monkeypatch.setattr(module, "_real_producer", forbidden)
@@ -338,7 +388,11 @@ def test_disabled_job_never_reads_keys_or_market_client(job_case, monkeypatch, s
     )
 
 
-def test_pre_stopped_job_does_not_open_database(job_case, monkeypatch):
+@pytest.mark.parametrize("configured", [False, True])
+def test_pre_stopped_job_does_not_open_database(job_case, monkeypatch, configured):
+    job_case.config = replace(
+        job_case.config, source_batches=SOURCE_BATCHES if configured else ()
+    )
     job_case.stop.set()
     monkeypatch.setattr(managed, "database", forbidden)
     assert (
@@ -347,7 +401,7 @@ def test_pre_stopped_job_does_not_open_database(job_case, monkeypatch):
     assert job_case.db.events == []
 
 
-@pytest.mark.parametrize("source", ["s2", "unknown", "", None, True])
+@pytest.mark.parametrize("source", ["s2", "unknown", "", None, True, [], {}])
 def test_unknown_source_rejected_before_resources(job_case, monkeypatch, source):
     monkeypatch.setattr(managed, "database", forbidden)
     with pytest.raises(ValueError, match="TYPED_STRATEGY_JOB_REQUIRED"):
@@ -420,7 +474,8 @@ def test_actual_release_preflight_precedes_keys_and_market(
     monkeypatch.setattr(module, "_market_client", forbidden)
     with pytest.raises(ValueError, match="^STRATEGY_PRODUCER_FROZEN_POLICY_MISMATCH$"):
         module.typed_runtime_job(value.stop, value.config, source)
-    report = json.loads(capsys.readouterr().out)
+    reports = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    report = next(row for row in reports if row["component"] == "typed-entry-batch")
     assert report["failure_counts"] == [
         {
             "stage": "CONFIGURATION",
@@ -445,7 +500,9 @@ def test_configuration_read_failure_is_sanitized_before_private_ports(
         module.typed_runtime_job(job_case.stop, job_case.config, "s3")
     output = capsys.readouterr().out
     assert "sensitive-config-and-query" not in output
-    assert json.loads(output)["failure_counts"] == [
+    reports = [json.loads(line) for line in output.splitlines()]
+    report = next(row for row in reports if row["component"] == "typed-entry-batch")
+    assert report["failure_counts"] == [
         {
             "stage": "CONFIGURATION",
             "reason": "STRATEGY_PRODUCER_CONFIG_UNAVAILABLE",
@@ -455,8 +512,15 @@ def test_configuration_read_failure_is_sanitized_before_private_ports(
 
 
 @pytest.mark.parametrize("phase", ["preflight", "open"])
-def test_fence_denial_precedes_private_dependencies(job_case, monkeypatch, phase):
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("source", ["quant", "tv_bridge", "s3"])
+def test_fence_denial_precedes_private_dependencies(
+    job_case, monkeypatch, phase, configured, source
+):
     value = job_case
+    value.config = replace(
+        value.config, source_batches=SOURCE_BATCHES if configured else ()
+    )
     if phase == "preflight":
         value.guard.preflight_failure = ValueError("FENCED")
     else:
@@ -464,7 +528,7 @@ def test_fence_denial_precedes_private_dependencies(job_case, monkeypatch, phase
     monkeypatch.setattr(managed, "private_for", forbidden)
     monkeypatch.setattr(module, "_market_client", forbidden)
     with pytest.raises(ValueError, match="FENCED"):
-        module.typed_runtime_job(value.stop, value.config, "quant")
+        module.typed_runtime_job(value.stop, value.config, source)
     assert "PRIVATE" not in value.db.events
 
 
@@ -526,7 +590,14 @@ def test_enabled_failure_closes_market_client(job_case, monkeypatch, stage):
     assert job_case.db.events.count("CLIENT_CLOSE") == 1
 
 
-def test_stop_after_consume_never_constructs_dispatcher(job_case, monkeypatch):
+@pytest.mark.parametrize("configured", [False, True])
+def test_stop_after_consume_never_constructs_dispatcher(
+    job_case, monkeypatch, configured
+):
+    job_case.config = replace(
+        job_case.config, source_batches=SOURCE_BATCHES if configured else ()
+    )
+
     def work(*_args, **_kwargs):
         job_case.stop.set()
         return {"status": "COMPLETED"}
@@ -553,6 +624,128 @@ def test_confirmed_dispatch_does_not_mask_consumption_blocker(job_case, outcome)
     assert module.typed_runtime_job(job_case.stop, job_case.config, "s3") == "BLOCKED"
 
 
+@pytest.mark.parametrize("source", ["quant", "s3", "tv_bridge"])
+def test_runtime_phase_timings_are_separate_from_business_outcomes(
+    job_case, monkeypatch, capsys, source
+):
+    ticks = iter(range(0, 1000, 10))
+    monkeypatch.setattr(module, "_diagnostic_tick", lambda: next(ticks))
+    job_case.entry_result = {"status": "BLOCKED"}
+    job_case.dispatch_results = {"order": "ACKNOWLEDGED"}
+    assert module.typed_runtime_job(job_case.stop, job_case.config, source) == "BLOCKED"
+    reports = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    report = next(row for row in reports if row["component"] == "typed-entry-job")
+    assert report == {
+        "component": "typed-entry-job",
+        "source": source,
+        "status": "BLOCKED",
+        "metrics": {
+            "elapsed_ms": 90 if source == "quant" else 70,
+            "maintenance_ms": 10,
+            **({"scan_ms": 10} if source == "quant" else {}),
+            "entry_ms": 10,
+            "dispatch_ms": 10,
+        },
+    }
+    assert "DISPATCH" in job_case.db.events
+    assert job_case.db.events[-1] == "CLIENT_CLOSE"
+
+
+@pytest.mark.parametrize("stage", ["maintenance", "scan", "entry", "dispatch"])
+def test_runtime_timing_preserves_original_exception_and_partial_stage_cost(
+    job_case, monkeypatch, capsys, stage
+):
+    failure = RuntimeError("sensitive-original-failure")
+
+    def fail(*_a, **_kw):
+        raise failure
+
+    ticks = iter(range(0, 1000, 10))
+    monkeypatch.setattr(module, "_diagnostic_tick", lambda: next(ticks))
+    if stage == "maintenance":
+        monkeypatch.setattr(maintenance, "run_signal_maintenance", fail)
+    else:
+        monkeypatch.setattr(
+            module,
+            {
+                "scan": "scan_catalog_cycle",
+                "entry": "run_entry_work",
+                "dispatch": "dispatch_prepared",
+            }[stage],
+            fail,
+        )
+    with pytest.raises(RuntimeError) as caught:
+        module.typed_runtime_job(job_case.stop, job_case.config, "quant")
+    assert caught.value is failure
+    output = capsys.readouterr().out
+    assert "sensitive-original-failure" not in output
+    reports = [json.loads(line) for line in output.splitlines()]
+    report = next(row for row in reports if row["component"] == "typed-entry-job")
+    phases = ("maintenance", "scan", "entry", "dispatch")
+    attempted = phases[: phases.index(stage) + 1]
+    assert report["status"] == "FAILED"
+    assert report["metrics"] == {
+        "elapsed_ms": 10 * (2 * len(attempted) + 1),
+        **{name + "_ms": 10 for name in attempted},
+    }
+    if stage in {"entry", "dispatch"}:
+        assert job_case.db.events[-1] == "CLIENT_CLOSE"
+
+
+@pytest.mark.parametrize("failure_port", ["clock", "stdout"])
+def test_runtime_diagnostic_failure_never_prevents_dispatch(
+    job_case, monkeypatch, failure_port
+):
+    def fail(*_a, **_kw):
+        raise OSError("unavailable diagnostic")
+
+    if failure_port == "clock":
+        monkeypatch.setattr(module.time, "monotonic_ns", fail)
+    else:
+        monkeypatch.setattr("builtins.print", fail)
+    assert (
+        module.typed_runtime_job(job_case.stop, job_case.config, "quant") == "COMPLETED"
+    )
+    assert "DISPATCH" in job_case.db.events
+    assert job_case.db.events[-1] == "CLIENT_CLOSE"
+
+
+def test_failed_diagnostics_preserve_original_error_and_resource_cleanup(
+    job_case, monkeypatch
+):
+    original = RuntimeError("original-business-error")
+
+    def fail_work(*_args, **_kwargs):
+        raise original
+
+    def fail_diagnostics(*_args, **_kwargs):
+        raise OSError("diagnostic-output-unavailable")
+
+    job_case.config = replace(job_case.config, source_batches=SOURCE_BATCHES)
+    monkeypatch.setattr(module, "run_entry_work", fail_work)
+    monkeypatch.setattr("builtins.print", fail_diagnostics)
+    monkeypatch.setattr(module.time, "monotonic_ns", fail_diagnostics)
+    with pytest.raises(RuntimeError) as caught:
+        module.typed_runtime_job(job_case.stop, job_case.config, "s3")
+    assert caught.value is original
+    assert job_case.db.events[-1] == "CLIENT_CLOSE"
+    assert "DISPATCH" not in job_case.db.events
+
+
+def test_paused_runtime_reports_only_executed_phases(job_case, monkeypatch, capsys):
+    ticks = iter(range(0, 1000, 10))
+    monkeypatch.setattr(module, "_diagnostic_tick", lambda: next(ticks))
+    assert (
+        module.typed_runtime_job(
+            job_case.stop, replace(job_case.config, entries_enabled=False), "s3"
+        )
+        == "COMPLETED"
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["metrics"] == {"elapsed_ms": 30, "maintenance_ms": 10}
+    assert "PRIVATE" not in job_case.db.events
+
+
 def test_fixed_entry_ports_use_bound_scope_and_no_keys(monkeypatch):
     config = configuration()
     binding = config.entry.binding
@@ -570,6 +763,9 @@ def test_fixed_entry_ports_use_bound_scope_and_no_keys(monkeypatch):
     assert result.job_target is module.typed_runtime_job
     assert result.sources == ("quant", "tv_bridge", "s3")
     assert result.job_args[0].entries_enabled is False
+    assert result.job_args[0].entry.limit == 40
+    assert result.job_args[0].entry.budget_ms == 20000
+    assert result.job_args[0].source_batches == ()
     enabled = module.typed_entry_ports_for(
         binding.tenant_id,
         target,
@@ -609,6 +805,186 @@ def test_port_configuration_fails_before_scope_lookup(monkeypatch, values):
 def test_job_configuration_requires_exact_fixed_types(change):
     with pytest.raises(ValueError, match="TYPED_STRATEGY_JOB_CONFIG_REQUIRED"):
         replace(configuration(), **change)
+
+
+SOURCE_BATCHES = (("quant", 20, 6000), ("tv_bridge", 16, 4000), ("s3", 64, 12000))
+
+
+def source_port_config(monkeypatch, values):
+    binding = configuration().entry.binding
+    target = {
+        "target_registry": binding.registry_id,
+        "binding_version": binding.binding_version,
+        "epoch": binding.epoch,
+        "worker_token": binding.worker_token,
+    }
+    monkeypatch.setattr(managed, "scope_for", lambda *_: binding.scope)
+    monkeypatch.setattr(managed, "private_for", forbidden)
+    monkeypatch.setattr(module, "_market_client", forbidden)
+    return module.typed_entry_ports_for(binding.tenant_id, target, values).job_args[0]
+
+
+def test_source_batch_configuration_is_complete_immutable_and_spawn_safe(monkeypatch):
+    values = {
+        "V2_TYPED_QUANT_BATCH_LIMIT": "20",
+        "V2_TYPED_QUANT_BATCH_BUDGET_MS": "6000",
+        "V2_TYPED_TV_BATCH_LIMIT": "16",
+        "V2_TYPED_TV_BATCH_BUDGET_MS": "4000",
+        "V2_TYPED_S3_BATCH_LIMIT": "64",
+        "V2_TYPED_S3_BATCH_BUDGET_MS": "12000",
+    }
+    config = source_port_config(monkeypatch, values)
+    assert config.source_batches == SOURCE_BATCHES
+    assert config.entry.limit == 40
+    assert config.entry.budget_ms == 20000
+    assert config.scan_limit == 100
+    values["V2_TYPED_QUANT_BATCH_LIMIT"] = "100"
+    assert config.source_batches == SOURCE_BATCHES
+    assert pickle.loads(pickle.dumps(config)) == config
+    with pytest.raises(FrozenInstanceError):
+        config.source_batches = ()
+    with pytest.raises(TypeError):
+        config.source_batches[0][1] = 100
+    changed = replace(config, source_batches=tuple(reversed(SOURCE_BATCHES)))
+    assert changed.source_batches == tuple(reversed(SOURCE_BATCHES))
+    assert config.source_batches == SOURCE_BATCHES
+
+
+def test_partial_source_batch_configuration_falls_back_field_by_field(monkeypatch):
+    config = source_port_config(
+        monkeypatch,
+        {
+            "V2_TYPED_ENTRY_BATCH_LIMIT": "43",
+            "V2_TYPED_ENTRY_BATCH_BUDGET_MS": "17000",
+            "V2_TYPED_QUANT_BATCH_LIMIT": "20",
+            "V2_TYPED_TV_BATCH_BUDGET_MS": "4000",
+        },
+    )
+    assert config.source_batches == (
+        ("quant", 20, 17000),
+        ("tv_bridge", 43, 4000),
+        ("s3", 43, 17000),
+    )
+    assert (config.entry.limit, config.entry.budget_ms) == (43, 17000)
+
+
+@pytest.mark.parametrize("prefix", ["QUANT", "TV", "S3"])
+@pytest.mark.parametrize(
+    "suffix,value",
+    [
+        ("LIMIT", "0"),
+        ("LIMIT", "101"),
+        ("LIMIT", "1.5"),
+        ("LIMIT", True),
+        ("BUDGET_MS", "99"),
+        ("BUDGET_MS", "60001"),
+        ("BUDGET_MS", "-1"),
+        ("BUDGET_MS", "６０００"),
+        ("BUDGET_MS", None),
+        ("BUDGET_MS", 6000),
+    ],
+)
+def test_source_batch_environment_rejected_before_scope_lookup(
+    monkeypatch, prefix, suffix, value
+):
+    monkeypatch.setattr(managed, "scope_for", forbidden)
+    with pytest.raises(ValueError, match="^TYPED_ENTRY_BATCH_CONFIG_INVALID$"):
+        module.typed_entry_ports_for(
+            str(uuid4()), {}, {f"V2_TYPED_{prefix}_BATCH_{suffix}": value}
+        )
+
+
+@pytest.mark.parametrize("prefix", ["QUANT", "TV", "S3"])
+def test_source_batch_parent_budget_reserves_dispatch_headroom(monkeypatch, prefix):
+    values = {
+        "V2_ENTRY_WORK_MS": "60000",
+        f"V2_TYPED_{prefix}_BATCH_BUDGET_MS": "55000",
+    }
+    config = source_port_config(monkeypatch, values)
+    assert max(row[2] for row in config.source_batches) == 55000
+    monkeypatch.setattr(managed, "scope_for", forbidden)
+    values[f"V2_TYPED_{prefix}_BATCH_BUDGET_MS"] = "55001"
+    with pytest.raises(ValueError, match="^TYPED_ENTRY_BATCH_CONFIG_INVALID$"):
+        module.typed_entry_ports_for(str(uuid4()), {}, values)
+
+
+@pytest.mark.parametrize(
+    "source_batches",
+    [
+        [],
+        list(SOURCE_BATCHES),
+        (list(SOURCE_BATCHES[0]), *SOURCE_BATCHES[1:]),
+        SOURCE_BATCHES[:2],
+        (*SOURCE_BATCHES, SOURCE_BATCHES[0]),
+        (SOURCE_BATCHES[0], SOURCE_BATCHES[0], SOURCE_BATCHES[2]),
+        (("unknown", 20, 6000), *SOURCE_BATCHES[1:]),
+        ((True, 20, 6000), *SOURCE_BATCHES[1:]),
+        (("quant", True, 6000), *SOURCE_BATCHES[1:]),
+        (("quant", 0, 6000), *SOURCE_BATCHES[1:]),
+        (("quant", 101, 6000), *SOURCE_BATCHES[1:]),
+        (("quant", 20.0, 6000), *SOURCE_BATCHES[1:]),
+        (("quant", 20, 99), *SOURCE_BATCHES[1:]),
+        (("quant", 20, 60001), *SOURCE_BATCHES[1:]),
+        (("quant", 20, "6000"), *SOURCE_BATCHES[1:]),
+        (("quant", 20, True), *SOURCE_BATCHES[1:]),
+        (("quant", 20, 6000, "extra"), *SOURCE_BATCHES[1:]),
+    ],
+)
+def test_source_batch_configuration_rejects_mutable_incomplete_or_invalid(
+    source_batches,
+):
+    with pytest.raises(ValueError, match="^TYPED_STRATEGY_JOB_CONFIG_REQUIRED$"):
+        replace(configuration(), source_batches=source_batches)
+
+
+@pytest.mark.parametrize("source", ["quant", "tv_bridge", "s3"])
+@pytest.mark.parametrize("configured", [False, True])
+def test_runtime_source_batch_only_changes_consumption_bounds(
+    job_case, monkeypatch, source, configured
+):
+    value = job_case
+    value.config = replace(
+        value.config,
+        source_batches=SOURCE_BATCHES if configured else (),
+    )
+    calls = {}
+
+    def observe(name, original):
+        def wrapped(*args, **kwargs):
+            calls[name] = kwargs
+            return original(*args, **kwargs)
+
+        return wrapped
+
+    for name in ("run_entry_work", "scan_catalog_cycle", "dispatch_prepared"):
+        monkeypatch.setattr(module, name, observe(name, getattr(module, name)))
+    monkeypatch.setattr(
+        maintenance,
+        "run_signal_maintenance",
+        observe("maintenance", maintenance.run_signal_maintenance),
+    )
+    assert module.typed_runtime_job(value.stop, value.config, source) == "COMPLETED"
+    work = calls["run_entry_work"]
+    expected = (
+        next(
+            (limit, budget) for name, limit, budget in SOURCE_BATCHES if name == source
+        )
+        if configured
+        else (value.config.entry.limit, value.config.entry.budget_ms)
+    )
+    assert (work["limit"], work["budget_ms"]) == expected
+    assert work["source"] == source
+    assert work["history_page_size"] == value.config.entry.history_page_size
+    assert work["history_budget_ms"] == value.config.entry.history_budget_ms
+    assert calls["dispatch_prepared"]["limit"] == 1
+    assert "limit" not in calls["maintenance"]
+    assert "budget_ms" not in calls["maintenance"]
+    assert calls["maintenance"]["source"] == source
+    if source == "quant":
+        assert calls["scan_catalog_cycle"]["limit"] == 100
+    else:
+        assert "scan_catalog_cycle" not in calls
+    assert value.db.events[-1] == "CLIENT_CLOSE"
 
 
 def dispatch_case():

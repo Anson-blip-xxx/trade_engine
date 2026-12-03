@@ -24,6 +24,7 @@ from v2_core.strategy_plan_admission import (
     require_plan_admission,
 )
 from v2_core.strategy_plan_store import read_trade_plan
+from v2_core.strategy_receipts import read_strategy_receipt
 
 RESOLUTION_SCHEMA = "strategy-signal-resolution-v1"
 DUPLICATE_REASON = "STRATEGY_OPPORTUNITY_ALREADY_CLAIMED"
@@ -42,10 +43,7 @@ def _outcome(conn, consumer, signal_id):
         WHERE d.consumer=%s AND d.signal_id=%s""",
         (consumer, signal_id),
     ).fetchone()
-    receipt = conn.execute(
-        "SELECT outcome,intent_id::text,reason FROM v2_signal_receipts WHERE consumer=%s AND signal_id=%s",
-        (consumer, signal_id),
-    ).fetchone()
+    receipt = read_strategy_receipt(conn, consumer, signal_id)
     return decision, receipt
 
 

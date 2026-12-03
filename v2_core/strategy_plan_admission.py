@@ -24,6 +24,7 @@ from v2_core.strategy_deployment import (
 )
 from v2_core.strategy_plan import TradePlan
 from v2_core.strategy_plan_store import read_trade_plan
+from v2_core.strategy_receipts import read_strategy_receipt
 from v2_core.strategy_registry import DeploymentBinding, StrategyRegistry
 
 NAMESPACE = "strategy-opportunity-execution-v1"
@@ -123,10 +124,7 @@ def require_plan_admission(conn, episode, *, deployment):
             consumer = json.dumps(
                 [*asdict(plan.scope).values(), plan.instance_id], separators=(",", ":")
             )
-            receipt = conn.execute(
-                "SELECT outcome,intent_id::text,reason FROM v2_signal_receipts WHERE consumer=%s AND signal_id=%s",
-                (consumer, row[2]),
-            ).fetchone()
+            receipt = read_strategy_receipt(conn, consumer, row[2])
             if receipt != ("INTENT", episode, "signal admitted"):
                 raise ValueError("signal receipt differs from admission")
         return expected
@@ -264,10 +262,9 @@ class StrategyPlanAdmission:
             proof.strategy_version,
         ):
             raise StrategyPlanAdmissionError("STRATEGY_OPPORTUNITY_INTENT_MISMATCH")
-        if signal_id is not None and conn.execute(
-            "SELECT outcome,intent_id::text,reason FROM v2_signal_receipts WHERE consumer=%s AND signal_id=%s",
-            (signal_consumer(intent), signal_id),
-        ).fetchone() != ("INTENT", intent.intent_id, "signal admitted"):
+        if signal_id is not None and read_strategy_receipt(
+            conn, signal_consumer(intent), signal_id
+        ) != ("INTENT", intent.intent_id, "signal admitted"):
             raise StrategyPlanAdmissionError("STRATEGY_OPPORTUNITY_SIGNAL_MISMATCH")
         require_plan_admission(
             conn,

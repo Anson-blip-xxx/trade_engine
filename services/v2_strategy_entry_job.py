@@ -159,6 +159,29 @@ def entry_transaction(connect, *, binding, guard, stop):
     return fenced
 
 
+def _entry_state_before_candidate(worker, maintenance, signal_id, *, has_producer):
+    # This optimization is deliberately not duck typed. An injected generic
+    # maintenance hook may do more than raw lifecycle maintenance, so its
+    # maintain/reload protocol must remain unchanged.
+    from services.v2_strategy_signal_maintenance import SignalMaintenance
+
+    inspected = None
+    if has_producer and type(maintenance) is SignalMaintenance:
+        inspected = maintenance.inspect_current_entry(worker, signal_id)
+    state, skip_empty_maintenance = (
+        (worker._load(signal_id), False) if inspected is None else inspected
+    )
+    if (
+        state.receipt is None
+        and state.candidate is None
+        and maintenance is not None
+        and not skip_empty_maintenance
+    ):
+        maintenance.maintain(signal_id)
+        state = worker._load(signal_id)
+    return state
+
+
 def run_entry_work(
     connect,
     *,
@@ -177,6 +200,7 @@ def run_entry_work(
     maintenance=None,
     store_factory=StrategyEntryStore,
     deployment_window=False,
+    stop_on_prepared=False,
 ):
     """Paged cold discovery then hot consumption; no global historical sweep.
 
@@ -195,6 +219,7 @@ def run_entry_work(
         or not callable(getattr(stop, "is_set", None))
         or not callable(store_factory)
         or type(deployment_window) is not bool
+        or type(stop_on_prepared) is not bool
         or (
             candidate_producer is not None
             and not callable(getattr(candidate_producer, "prepare", None))
@@ -243,33 +268,34 @@ def run_entry_work(
             consume = worker.consume
 
             def prepare_then_consume(signal_id, *, context):
-                state = worker._load(signal_id)
-                if state.receipt is None and state.candidate is None:
-                    if maintenance is not None:
-                        maintenance.maintain(signal_id)
-                        state = worker._load(signal_id)
-                    if (
-                        candidate_producer is not None
-                        and state.receipt is None
-                        and state.candidate is None
-                    ):
-                        prepared = candidate_producer.prepare(signal_id)
-                        if prepared.get("status") == "DEFERRED":
-                            # A proven absence of a setup is a successful scan,
-                            # not an unhealthy worker. Do not ACK it: later
-                            # closed bars can still produce a fresh structure.
-                            # Unknown data, sizing or ownership failures must
-                            # remain visible blockers, never inferred healthy.
-                            if (
-                                prepared.get("observation") == "NO_SETUP"
-                                and prepared.get("reason") in _NO_SETUP_REASONS
-                            ):
-                                expected_waits[signal_id] = prepared["reason"]
-                            return {
-                                **prepared,
-                                "signal_id": signal_id,
-                                "execution_authorized": False,
-                            }
+                state = _entry_state_before_candidate(
+                    worker,
+                    maintenance,
+                    signal_id,
+                    has_producer=candidate_producer is not None,
+                )
+                if (
+                    candidate_producer is not None
+                    and state.receipt is None
+                    and state.candidate is None
+                ):
+                    prepared = candidate_producer.prepare(signal_id)
+                    if prepared.get("status") == "DEFERRED":
+                        # A proven absence of a setup is a successful scan,
+                        # not an unhealthy worker. Do not ACK it: later
+                        # closed bars can still produce a fresh structure.
+                        # Unknown data, sizing or ownership failures must
+                        # remain visible blockers, never inferred healthy.
+                        if (
+                            prepared.get("observation") == "NO_SETUP"
+                            and prepared.get("reason") in _NO_SETUP_REASONS
+                        ):
+                            expected_waits[signal_id] = prepared["reason"]
+                        return {
+                            **prepared,
+                            "signal_id": signal_id,
+                            "execution_authorized": False,
+                        }
                 return consume(signal_id, context=context)
 
             worker.consume = prepare_then_consume
@@ -317,6 +343,7 @@ def run_entry_work(
             limit=limit,
             hot_only=True,
             budget_ms=budget_ms,
+            stop_on_prepared=stop_on_prepared,
             stop_requested=stop.is_set,
         )
         diagnostics = queue.last_run_diagnostics

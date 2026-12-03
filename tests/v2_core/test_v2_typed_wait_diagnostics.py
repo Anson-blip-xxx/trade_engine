@@ -1,6 +1,7 @@
 """Latest typed waits are observability, never retry/authority/completion proof."""
 
 import json
+from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -254,3 +255,132 @@ def test_batch_log_failure_cannot_interrupt_dispatch(monkeypatch):
     monkeypatch.setattr("builtins.print", unavailable)
     runtime._batch_diagnostic({"status": "COMPLETED", "signals": {}}, "s3")
     runtime._batch_diagnostic(None, "s3")
+
+
+def test_batch_metrics_only_emit_fixed_bounded_numeric_fields(capsys):
+    expected = {
+        "elapsed_ms": 16000,
+        "discovery_ms": 0,
+        "claim_ms": 200.25,
+        "context_ms": 100,
+        "consume_ms": 13000,
+        "ack_ms": 300,
+        "processed": 40,
+    }
+    runtime._batch_diagnostic(
+        {
+            "status": "BLOCKED",
+            "metrics": {
+                **expected,
+                "secret": "private-value",
+                "scope": "private-scope",
+                "history_page": {"raw_query": "private-sql"},
+            },
+        },
+        "quant",
+    )
+    output = capsys.readouterr().out
+    assert "private" not in output
+    assert json.loads(output)["metrics"] == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        True,
+        False,
+        None,
+        "123",
+        -1,
+        3600001,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        {},
+        [],
+        Decimal(1),
+    ],
+)
+def test_batch_metrics_reject_invalid_values_without_leaking_payload(capsys, value):
+    fields = (
+        "elapsed_ms",
+        "discovery_ms",
+        "claim_ms",
+        "context_ms",
+        "consume_ms",
+        "ack_ms",
+        "processed",
+    )
+    runtime._batch_diagnostic({"metrics": dict.fromkeys(fields, value)}, "s3")
+    assert json.loads(capsys.readouterr().out)["metrics"] == {}
+
+
+@pytest.mark.parametrize("count", [101, 1.0])
+def test_batch_metrics_processed_requires_bounded_integer(capsys, count):
+    runtime._batch_diagnostic(
+        {"metrics": {"processed": count, "elapsed_ms": 3600000}}, "s3"
+    )
+    assert json.loads(capsys.readouterr().out)["metrics"] == {"elapsed_ms": 3600000}
+
+
+def test_job_metrics_filter_unknown_fields_and_invalid_identifiers(capsys):
+    runtime._job_diagnostic(
+        {
+            "maintenance_ms": 20,
+            "scan_ms": float("nan"),
+            "entry_ms": True,
+            "dispatch_ms": -1,
+            "scope": "private-scope",
+            "secret": "private-value",
+        },
+        "private-source",
+        "private-status",
+        None,
+    )
+    output = capsys.readouterr().out
+    assert "private" not in output
+    assert json.loads(output) == {
+        "component": "typed-entry-job",
+        "source": "UNKNOWN",
+        "status": "UNKNOWN",
+        "metrics": {"maintenance_ms": 20},
+    }
+
+
+@pytest.mark.parametrize("metrics", [None, [], "private-metrics", 42])
+def test_job_metrics_malformed_container_is_not_serialized(capsys, metrics):
+    runtime._job_diagnostic(metrics, {"private-source": True}, [], None)
+    report = json.loads(capsys.readouterr().out)
+    assert report == {
+        "component": "typed-entry-job",
+        "source": "UNKNOWN",
+        "status": "UNKNOWN",
+        "metrics": {},
+    }
+
+
+def test_job_metric_output_is_bounded_and_backwards_clock_is_ignored(
+    monkeypatch, capsys
+):
+    monkeypatch.setattr(runtime, "_diagnostic_tick", lambda: 100)
+    runtime._job_diagnostic(
+        {
+            **{f"private-{index}": "sensitive-value" for index in range(1000)},
+            "elapsed_ms": 100,
+            "maintenance_ms": 3600001,
+            "scan_ms": 10.5,
+            "entry_ms": float("inf"),
+            "dispatch_ms": 3600000,
+        },
+        "s3",
+        "FAILED",
+        101,
+    )
+    output = capsys.readouterr().out
+    assert len(output) < 250
+    assert "sensitive" not in output and "private" not in output
+    assert json.loads(output)["metrics"] == {
+        "elapsed_ms": 100,
+        "scan_ms": 10.5,
+        "dispatch_ms": 3600000,
+    }

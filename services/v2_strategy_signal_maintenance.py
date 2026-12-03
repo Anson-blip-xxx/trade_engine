@@ -34,7 +34,11 @@ from v2_core.strategy_entry_store import (
     _decision_matches,
     _proof_size,
 )
-from v2_core.strategy_entry_worker import EntryReceipt
+from v2_core.strategy_entry_worker import (
+    EntryReceipt,
+    EntrySignalState,
+    TypedEntryWorker,
+)
 from v2_core.strategy_pending_cleanup import StrategyPendingCleanup
 from v2_core.strategy_registry import strategy_identifier
 from v2_core.strategy_signal_window import (
@@ -246,6 +250,41 @@ class SignalMaintenance:
         value = self.stop.is_set()
         if type(value) is not bool or value:
             raise ValueError("STRATEGY_MAINTENANCE_STOPPED")
+
+    def inspect_current_entry(self, worker, signal_id):
+        """Read this worker's state once; optionally omit a known-empty sweep.
+
+        This is only a routing hint for the immediate candidate hook, not a
+        receipt, candidate, lease or authorization. The producer still reads
+        recovery/freshness again before and after market I/O. Accept no caller-
+        supplied state: the exact scoped typed worker owns this fresh read.
+        Generic workers and maintenance adapters retain the original protocol.
+        """
+        if (
+            type(worker) is not TypedEntryWorker
+            or worker.scope != self.scope
+            or worker.source != self.source
+        ):
+            return None
+        identity = self.store._identity(self.scope, self.source, signal_id)
+        self._stopped()
+        state = worker._load(identity)
+        self._stopped()
+        if (
+            type(state) is not EntrySignalState
+            or state.signal_id != identity
+            or state.source != self.source
+            or state.environment != self.scope.environment
+        ):
+            raise ValueError("STRATEGY_MAINTENANCE_ENTRY_STATE_MISMATCH")
+        snapshot = state.snapshot
+        current_unfrozen = (
+            state.candidate is None
+            and state.receipt is None
+            and snapshot["signal"] != "EVENT_END"
+            and snapshot["observed_at"] <= state.now_ms < snapshot["expires_at_ms"]
+        )
+        return state, current_unfrozen
 
     @contextmanager
     def transaction(self):

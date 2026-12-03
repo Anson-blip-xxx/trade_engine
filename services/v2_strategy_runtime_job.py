@@ -7,10 +7,12 @@ No legacy evaluator, model, Redis context or dynamic import name is accepted.
 """
 
 import json
+import math
 import time
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from uuid import UUID
 
 from services.v2_entry_worker import EntryPorts
 from services.v2_execution_guard import create_execution_guard
@@ -30,6 +32,11 @@ from v2_core.strategy_registry import StrategySpec, strategy_identifier
 SPEC = StrategySpec(
     "causal-trend", "causal-trend-v1", PLAN_SCHEMA, "causal-structure-v1", "risk-trail"
 )
+_SOURCE_BATCH_PREFIXES = (
+    ("quant", "QUANT"),
+    ("tv_bridge", "TV"),
+    ("s3", "S3"),
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +45,7 @@ class StrategyJobConfig:
     entries_enabled: bool = False
     selected_leverage: int = 2
     scan_limit: int = 100
+    source_batches: tuple = ()
 
     def __post_init__(self):
         if (
@@ -49,6 +57,29 @@ class StrategyJobConfig:
             or type(self.scan_limit) is not int
             or not 1 <= self.scan_limit <= 100
         ):
+            raise ValueError("TYPED_STRATEGY_JOB_CONFIG_REQUIRED")
+        if type(self.source_batches) is not tuple:
+            raise ValueError("TYPED_STRATEGY_JOB_CONFIG_REQUIRED")
+        if not self.source_batches:
+            return
+        if len(self.source_batches) != 3:
+            raise ValueError("TYPED_STRATEGY_JOB_CONFIG_REQUIRED")
+        sources = set()
+        for item in self.source_batches:
+            if (
+                type(item) is not tuple
+                or len(item) != 3
+                or type(item[0]) is not str
+                or item[0] not in {"quant", "tv_bridge", "s3"}
+                or item[0] in sources
+                or type(item[1]) is not int
+                or not 1 <= item[1] <= 100
+                or type(item[2]) is not int
+                or not 100 <= item[2] <= 60000
+            ):
+                raise ValueError("TYPED_STRATEGY_JOB_CONFIG_REQUIRED")
+            sources.add(item[0])
+        if sources != {"quant", "tv_bridge", "s3"}:
             raise ValueError("TYPED_STRATEGY_JOB_CONFIG_REQUIRED")
 
 
@@ -87,6 +118,24 @@ def typed_entry_ports_for(tenant, target, values):
     process_budget = bounded_setting("V2_ENTRY_WORK_MS", 90000, 60000, 300000)
     if batch_budget > process_budget - 5000:
         raise ValueError("TYPED_ENTRY_BATCH_CONFIG_INVALID")
+    source_batches = ()
+    if any(
+        f"V2_TYPED_{prefix}_BATCH_{suffix}" in values
+        for _, prefix in _SOURCE_BATCH_PREFIXES
+        for suffix in ("LIMIT", "BUDGET_MS")
+    ):
+        source_batches = tuple(
+            (
+                source,
+                bounded_setting(f"V2_TYPED_{prefix}_BATCH_LIMIT", batch_limit, 1, 100),
+                bounded_setting(
+                    f"V2_TYPED_{prefix}_BATCH_BUDGET_MS", batch_budget, 100, 60000
+                ),
+            )
+            for source, prefix in _SOURCE_BATCH_PREFIXES
+        )
+        if any(budget > process_budget - 5000 for _, _, budget in source_batches):
+            raise ValueError("TYPED_ENTRY_BATCH_CONFIG_INVALID")
     binding = ManagementBinding(
         scope_for(tenant, target),
         tenant,
@@ -105,7 +154,9 @@ def typed_entry_ports_for(tenant, target, values):
         limit=batch_limit,
         budget_ms=batch_budget,
     )
-    config = StrategyJobConfig(entry, mode == "true", int(leverage))
+    config = StrategyJobConfig(
+        entry, mode == "true", int(leverage), source_batches=source_batches
+    )
     return EntryPorts(
         binding, typed_runtime_job, (config,), ("quant", "tv_bridge", "s3")
     )
@@ -216,6 +267,85 @@ _BATCH_FAILURE_CODES = frozenset(
     }
 )
 
+_BATCH_METRIC_BOUNDS = {
+    **dict.fromkeys(
+        (
+            "elapsed_ms",
+            "discovery_ms",
+            "claim_ms",
+            "context_ms",
+            "consume_ms",
+            "ack_ms",
+        ),
+        3600000,
+    ),
+    "processed": 100,
+}
+_JOB_METRIC_BOUNDS = dict.fromkeys(
+    ("elapsed_ms", "maintenance_ms", "scan_ms", "entry_ms", "dispatch_ms"), 3600000
+)
+
+
+def _bounded_metrics(values, bounds):
+    """Only fixed metric names and finite, bounded plain numbers leave the job."""
+    if type(values) is not dict:
+        return {}
+    result = {}
+    for key, upper in bounds.items():
+        value = values.get(key)
+        if (type(value) is int and 0 <= value <= upper) or (
+            key != "processed"
+            and type(value) is float
+            and math.isfinite(value)
+            and 0 <= value <= upper
+        ):
+            result[key] = value
+    return result
+
+
+def _diagnostic_tick():
+    try:
+        return time.monotonic_ns() // 1000000
+    except Exception:  # noqa: BLE001 - timing is never an execution dependency
+        return None
+
+
+@contextmanager
+def _timed_stage(metrics, key):
+    started = _diagnostic_tick()
+    try:
+        yield
+    finally:
+        try:
+            ended = _diagnostic_tick()
+            if type(started) is int and type(ended) is int and ended >= started:
+                metrics[key] = ended - started
+        except Exception:  # noqa: BLE001,S110 - retain original result/exception
+            pass
+
+
+def _job_diagnostic(metrics, source, status, started):
+    """One per-job phase summary, including partial work on an exception path."""
+    try:
+        values = dict(metrics) if type(metrics) is dict else {}
+        ended = _diagnostic_tick()
+        if type(started) is int and type(ended) is int and ended >= started:
+            values["elapsed_ms"] = ended - started
+        payload = {
+            "component": "typed-entry-job",
+            "source": source
+            if type(source) is str and source in {"quant", "tv_bridge", "s3"}
+            else "UNKNOWN",
+            "status": status
+            if type(status) is str
+            and status in {"COMPLETED", "BLOCKED", "BUSY", "STOPPED", "FAILED"}
+            else "UNKNOWN",
+            "metrics": _bounded_metrics(values, _JOB_METRIC_BOUNDS),
+        }
+        print(json.dumps(payload, separators=(",", ":"), allow_nan=False), flush=True)
+    except Exception:  # noqa: BLE001,S110 - reporting cannot affect any job boundary
+        pass
+
 
 def _batch_diagnostic(result, source):
     """One bounded, identity-free summary, not a health/permission decision.
@@ -287,6 +417,7 @@ def _batch_diagnostic(result, source):
             if type(status) is str and status in {"COMPLETED", "BLOCKED", "BUSY"}
             else "UNKNOWN",
             "processed": min(100, len(signals)) if type(signals) is dict else 0,
+            "metrics": _bounded_metrics(result.get("metrics"), _BATCH_METRIC_BOUNDS),
             "wait_counts": [
                 {
                     "stage": "CANDIDATE",
@@ -598,11 +729,20 @@ def _real_producer(connect, *, config, source, stop, guard, reader, private):
 
 def typed_runtime_job(stop, config, source):
     """One finite job. Parent timeout remains the hard isolation boundary."""
-    if type(config) is not StrategyJobConfig or source not in {
-        "quant",
-        "tv_bridge",
-        "s3",
-    }:
+    started, metrics, status = _diagnostic_tick(), {}, "FAILED"
+    try:
+        status = _run_typed_runtime_job(stop, config, source, metrics)
+        return status
+    finally:
+        _job_diagnostic(metrics, source, status, started)
+
+
+def _run_typed_runtime_job(stop, config, source, metrics):
+    if (
+        type(config) is not StrategyJobConfig
+        or type(source) is not str
+        or source not in {"quant", "tv_bridge", "s3"}
+    ):
         raise ValueError("TYPED_STRATEGY_JOB_REQUIRED")
     if stop.is_set():
         return "STOPPED"
@@ -616,35 +756,47 @@ def typed_runtime_job(stop, config, source):
 
     connect = _bounded_connect(database())
     spec, binding = config.entry, config.entry.binding
+    # Source quotas only constrain consumption. Catalog scanning, maintenance,
+    # dispatch and the parent process/stop fence keep their own existing bounds.
+    batch_limit, batch_budget = next(
+        (
+            (limit, budget)
+            for name, limit, budget in config.source_batches
+            if name == source
+        ),
+        (spec.limit, spec.budget_ms),
+    )
     guard = create_execution_guard(connect, **binding.guard_args)
     guard.preflight(scope=binding.scope)
-    maintained = run_signal_maintenance(
-        connect,
-        binding=binding,
-        producer=spec.producer,
-        source=source,
-        stop=stop,
-        guard=guard,
-        deployment_window=True,
-    )
+    with _timed_stage(metrics, "maintenance_ms"):
+        maintained = run_signal_maintenance(
+            connect,
+            binding=binding,
+            producer=spec.producer,
+            source=source,
+            stop=stop,
+            guard=guard,
+            deployment_window=True,
+        )
     maintenance_blocked = maintained.get("status") != "COMPLETED" or any(
         item.get("status") == "BLOCKED"
         for lane in ("signals", "cleanup")
         for item in maintained.get(lane, {}).values()
     )
     if source == "quant" and not stop.is_set():
-        scan_catalog_cycle(
-            connect,
-            binding=binding,
-            instance_id=spec.producer,
-            guard=guard,
-            stop=stop,
-            limit=config.scan_limit,
-            catalog_max_age_ms=MarketPolicy.read(
-                connect, "SANDBOX"
-            ).catalog_max_age_seconds
-            * 1000,
-        )
+        with _timed_stage(metrics, "scan_ms"):
+            scan_catalog_cycle(
+                connect,
+                binding=binding,
+                instance_id=spec.producer,
+                guard=guard,
+                stop=stop,
+                limit=config.scan_limit,
+                catalog_max_age_ms=MarketPolicy.read(
+                    connect, "SANDBOX"
+                ).catalog_max_age_seconds
+                * 1000,
+            )
     if not config.entries_enabled or stop.is_set():
         return (
             "STOPPED"
@@ -692,48 +844,61 @@ def typed_runtime_job(stop, config, source):
             reader=reader,
             private=private,
         )
-        result = run_entry_work(
-            connect,
-            binding=binding,
-            registry=spec.registry(),
-            producer=spec.producer,
-            source=source,
-            stop=stop,
-            clock_ms=_clock,
-            limit=spec.limit,
-            budget_ms=spec.budget_ms,
-            history_page_size=spec.history_page_size,
-            history_budget_ms=spec.history_budget_ms,
-            guard=guard,
-            deployment_window=True,
-            candidate_producer=producer,
-            maintenance=SignalMaintenance(
+        with _timed_stage(metrics, "entry_ms"):
+            result = run_entry_work(
                 connect,
                 binding=binding,
+                registry=spec.registry(),
                 producer=spec.producer,
                 source=source,
                 stop=stop,
+                clock_ms=_clock,
+                limit=batch_limit,
+                budget_ms=batch_budget,
+                history_page_size=spec.history_page_size,
+                history_budget_ms=spec.history_budget_ms,
                 guard=guard,
                 deployment_window=True,
-            ),
-            store_factory=MaintainedEntryStore,
-        )
+                candidate_producer=producer,
+                stop_on_prepared=True,
+                maintenance=SignalMaintenance(
+                    connect,
+                    binding=binding,
+                    producer=spec.producer,
+                    source=source,
+                    stop=stop,
+                    guard=guard,
+                    deployment_window=True,
+                ),
+                store_factory=MaintainedEntryStore,
+            )
         _history_diagnostic(result, source)
         _batch_diagnostic(result, source)
         if stop.is_set():
             return "STOPPED"
-        runtime = _dispatch_runtime(
-            connect,
-            binding=binding,
-            guard=guard,
-            private=private,
-            public=public,
-            reader=reader,
-            stop=stop,
-        )
-        dispatched = dispatch_prepared(
-            connect, runtime=runtime, config=config, guard=guard, stop=stop, limit=1
-        )
+        with _timed_stage(metrics, "dispatch_ms"):
+            runtime = _dispatch_runtime(
+                connect,
+                binding=binding,
+                guard=guard,
+                private=private,
+                public=public,
+                reader=reader,
+                stop=stop,
+            )
+            dispatched = dispatch_prepared(
+                connect,
+                runtime=runtime,
+                config=config,
+                guard=guard,
+                stop=stop,
+                limit=1,
+                preferred_signals=tuple(
+                    identity
+                    for identity, outcome in result.get("signals", {}).items()
+                    if outcome == "PREPARED"
+                ),
+            )
         if any(
             outcome not in {"ACKNOWLEDGED", "FILLED", "PARTIALLY_FILLED"}
             for outcome in dispatched.values()
@@ -744,9 +909,19 @@ def typed_runtime_job(stop, config, source):
         client.close()
 
 
-def dispatch_prepared(connect, *, runtime, config, guard, stop, limit=5):
-    """Fair typed-only preparation scan; ambiguous orders are management work."""
+def dispatch_prepared(
+    connect, *, runtime, config, guard, stop, limit=5, preferred_signals=()
+):
+    """Dispatch one just-prepared receipt first, then bounded fair recovery.
+
+    A signal hint is scheduling metadata, never an order identity or permission.
+    Resolve it through this strategy consumer's durable INTENT receipt and the
+    same scoped typed PREPARED/OPEN predicate as recovery. The original dispatch
+    risk, generation, stop and submission-CAS checks remain authoritative.
+    """
     from dataclasses import asdict
+
+    from v2_core.strategy import StrategyScope
 
     if (
         type(config) is not StrategyJobConfig
@@ -755,25 +930,59 @@ def dispatch_prepared(connect, *, runtime, config, guard, stop, limit=5):
         or not 1 <= limit <= 10
     ):
         raise ValueError("TYPED_DISPATCH_ENABLED_REQUIRED")
+    if type(preferred_signals) is not tuple or len(preferred_signals) > 1:
+        raise ValueError("TYPED_DISPATCH_SIGNAL_HINT_INVALID")
+    for identity in preferred_signals:
+        try:
+            if type(identity) is not str or str(UUID(identity)) != identity:
+                raise ValueError("invalid identity")
+        except (ValueError, AttributeError):
+            raise ValueError("TYPED_DISPATCH_SIGNAL_HINT_INVALID") from None
     binding, consumer = config.entry.binding, config.entry.binding.scope
     if runtime.scope != consumer:
         raise ValueError("TYPED_DISPATCH_SCOPE_MISMATCH")
     write = entry_transaction(connect, binding=binding, guard=guard, stop=stop)
     key = binding.scope.key + ":" + config.entry.producer
     with write() as conn:
-        cursor = conn.execute(
-            "SELECT order_id FROM v2_strategy_dispatch_cursors WHERE consumer=%s",
-            (key,),
-        ).fetchone()
-        after = cursor[0] if cursor else ""
-        rows = conn.execute(
-            "SELECT o.order_id::text FROM v2_orders o JOIN v2_trade_intents i ON i.intent_id=o.episode_id "
-            "JOIN v2_decision_evidence e USING(evidence_ref) WHERE "
-            "(i.exchange,i.account_id,i.environment,i.product)=(%s,%s,%s,%s) "
-            "AND i.producer=%s AND e.snapshot ? 'strategy_plan' AND o.leg='OPEN' "
-            "AND o.status='PREPARED' ORDER BY (o.order_id::text<=%s),o.order_id LIMIT %s",
-            (*asdict(consumer).values(), config.entry.producer, after, limit),
-        ).fetchall()
+        rows = []
+        if preferred_signals:
+            strategy_scope = StrategyScope(
+                **asdict(consumer), producer=config.entry.producer
+            )
+            rows = conn.execute(
+                "SELECT o.order_id::text FROM v2_signal_receipts r "
+                "JOIN v2_trade_intents i ON i.intent_id=r.intent_id AND i.signal_id=r.signal_id "
+                "JOIN v2_orders o ON o.episode_id=i.intent_id "
+                "JOIN v2_decision_evidence e ON e.evidence_ref=i.evidence_ref "
+                "WHERE r.consumer=%s AND r.signal_id=%s AND r.outcome='INTENT' "
+                "AND (i.exchange,i.account_id,i.environment,i.product)=(%s,%s,%s,%s) "
+                "AND i.producer=%s AND e.snapshot ? 'strategy_plan' "
+                "AND o.leg='OPEN' AND o.status='PREPARED' "
+                "ORDER BY o.order_id LIMIT 1",
+                (
+                    strategy_scope.consumer,
+                    preferred_signals[0],
+                    *asdict(consumer).values(),
+                    config.entry.producer,
+                ),
+            ).fetchall()
+        # Do not put an unrelated expired order ahead of the newly frozen quote.
+        # If no matching current preparation exists, the original persistent
+        # fair scan still advances bounded historical recovery on this call.
+        if not rows:
+            cursor = conn.execute(
+                "SELECT order_id FROM v2_strategy_dispatch_cursors WHERE consumer=%s",
+                (key,),
+            ).fetchone()
+            after = cursor[0] if cursor else ""
+            rows = conn.execute(
+                "SELECT o.order_id::text FROM v2_orders o JOIN v2_trade_intents i ON i.intent_id=o.episode_id "
+                "JOIN v2_decision_evidence e USING(evidence_ref) WHERE "
+                "(i.exchange,i.account_id,i.environment,i.product)=(%s,%s,%s,%s) "
+                "AND i.producer=%s AND e.snapshot ? 'strategy_plan' AND o.leg='OPEN' "
+                "AND o.status='PREPARED' ORDER BY (o.order_id::text<=%s),o.order_id LIMIT %s",
+                (*asdict(consumer).values(), config.entry.producer, after, limit),
+            ).fetchall()
     results = {}
     for (order_id,) in rows:
         if stop.is_set():

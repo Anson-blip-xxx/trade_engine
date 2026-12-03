@@ -320,6 +320,9 @@ def producer_scene(monkeypatch, error, *, refresh=None, catalog_valid=True):
     producer.market = SimpleNamespace(read_latest=market)
     producer.market_max_age_ms = 90000
     producer.market_refresh = refresh
+    # This __new__ fixture bypasses constructor-owned ports. Mirror the real
+    # producer's per-job catalog instance, preserving the same call assertions.
+    producer.catalog = Catalog()
     producer.source = "quant"
     monkeypatch.setattr(
         producer_module,

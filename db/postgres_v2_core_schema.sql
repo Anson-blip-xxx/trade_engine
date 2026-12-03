@@ -429,7 +429,11 @@ CREATE TABLE v2_signal_receipts (
     PRIMARY KEY (consumer,signal_id),
     CHECK ((outcome='INTENT' AND intent_id IS NOT NULL) OR
            (outcome<>'INTENT' AND intent_id IS NULL))
+) WITH (
+    autovacuum_analyze_scale_factor = 0,
+    autovacuum_analyze_threshold = 10000
 );
+ALTER TABLE v2_signal_receipts ALTER COLUMN consumer SET STATISTICS 1000;
 CREATE TRIGGER v2_signal_receipts_immutable BEFORE UPDATE OR DELETE ON v2_signal_receipts
 FOR EACH ROW EXECUTE FUNCTION v2_reject_mutation();
 ALTER TABLE v2_decision_evidence ADD COLUMN signal_id UUID

@@ -182,6 +182,32 @@ class Catalog:
         if environment not in {"SANDBOX", "LIVE"}:
             raise ValueError("MARKET_ENVIRONMENT_REQUIRED")
         self.connect, self.environment, self.clock = connect, environment, clock_ms
+        # Only immutable bytes which passed canonical validation and the stored
+        # digest are remembered. Never retain a listing object or its freshness.
+        self._verified_catalog = None
+
+    @staticmethod
+    def _plain_json(value):
+        """Exclude JSON encoder coercions before reusing a byte-level proof.
+
+        For example {1: ...} and {"1": ...}, or a tuple and a list, can encode
+        identically although only one satisfies canonical's input contract.
+        Credential checks need not repeat for identical, previously validated
+        bytes, but no non-native type may borrow that previous validation.
+        """
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            kind = type(item)
+            if kind is dict:
+                if any(type(key) is not str for key in item):
+                    return False
+                pending.extend(item.values())
+            elif kind is list:
+                pending.extend(item)
+            elif item is not None and kind not in (str, int, bool):
+                return False
+        return type(value) is dict
 
     def save(self, response):
         data = contracts(response)
@@ -205,8 +231,29 @@ class Catalog:
             ).fetchone()
         if row is None or not 0 <= self.clock() - row[0] <= max_age_ms:
             raise ValueError("CONTRACT_CATALOG_STALE")
-        if digest(canonical(row[1])) != row[2]:
-            raise ValueError("CONTRACT_CATALOG_CORRUPT")
+        previous = self._verified_catalog
+        matched = False
+        if previous is not None:
+            import json
+
+            try:
+                encoded = json.dumps(
+                    row[1], sort_keys=True, separators=(",", ":"), allow_nan=False
+                )
+            except Exception:  # noqa: BLE001 - preserve the canonical failure path below
+                encoded = None
+            matched = (
+                type(row[2]) is str
+                and row[2] == previous[1]
+                and encoded == previous[0]
+                and self._plain_json(row[1])
+            )
+        if not matched:
+            encoded = canonical(row[1])
+            fingerprint = digest(encoded)
+            if fingerprint != row[2]:
+                raise ValueError("CONTRACT_CATALOG_CORRUPT")
+            self._verified_catalog = (encoded, fingerprint)
         return {"observed_at_ms": row[0], "contracts": row[1], "digest": row[2]}
 
 

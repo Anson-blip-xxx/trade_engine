@@ -191,6 +191,12 @@ class CandidateProducer:
         self.store = store_factory(connect)
         self.market_max_age_ms = market_max_age_ms
         self.market_refresh = market_refresh
+        # A producer lives only for this scoped job. The catalog still reads
+        # the full current DB row and clock on every prepare; only validation
+        # of identical canonical bytes can be reused within the batch.
+        self.catalog = Catalog(
+            self._read_connection, binding.scope.environment, self._now
+        )
 
     @contextmanager
     def _read_connection(self):
@@ -263,9 +269,7 @@ class CandidateProducer:
             return self._deferred(identity, "STRATEGY_PRODUCER_DEPLOYMENT_DISABLED")
         self.registry.resolve_entry(deployment)
         builder_policy, sizing_policy, config = _policies(deployment)
-        catalog = Catalog(self._read_connection, state.environment, self._now).snapshot(
-            config["catalog_max_age_ms"]
-        )
+        catalog = self.catalog.snapshot(config["catalog_max_age_ms"])
         rules = _rules(catalog["contracts"].get(snapshot["symbol"]), snapshot["symbol"])
         try:
             frame = self.market.read_latest(
