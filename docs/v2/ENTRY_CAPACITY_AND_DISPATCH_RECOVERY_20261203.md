@@ -641,3 +641,37 @@ quant残余两条的独立归因：USELESS due11:26:06，同expiry stale队列�
 需约35–40秒额外队列时间但已到原expiry，不能延长TTL补作验收。此窗口含
 旧容量和发布等待，不据此断言纯新容量稳态足够或不足；数据供给与重试时机
 仍需分别观察，不再为这两条做未经证据支持的排序改动。
+
+当前11:30量化窗口独立一次快照11:37:25.667：物理LIMIT600覆盖528个身份，
+全部建task，377首次/151未尝试、130至少retry，共563次attempt；108stale，
+其中101已due无lease、最老等待194.1秒；4ZERO_ATR/2taker缺失另计，原expiry
+尚余454.3秒。较上一跨发布窗口约+7m35时189首次进展更快，但不是同条件
+吞吐翻倍证明，也不是完整周期验收。随后本次诊断发布会再次跨越该窗口。
+
+## 2071208 最终诊断修正发布
+
+代码2071208已推送feature/v2-architecture；发布包
+`/opt/trade-engine-v2/releases/position-wait-2071208-20261203`。
+同config_digest的generation25→26 DRAINING，确认无未决OPEN后停止旧控制器，
+核验MainPID=0且原cgroup消失，再原子切换。新PID3559091/NRestarts0；管理
+CURRENT后generation27 ACTIVE，走正常ExecutionRoutes申请epoch48。
+经过RECOVERING_SOURCE/RESUME_COVERAGE_UNAVAILABLE/SOURCE_PROCESS_NOT_STOPPED
+交接状态后，约11:39实际48 ACTIVE/blockers=[]。未绕过这些检查；新epoch
+已完成的连续两轮管理CLEAR，recovery/protection/exits均CLEAR。
+
+签名只读复核4仓及4个原生止损未变、普通挂单为空。没有强制平仓、补交易、
+清历史、复活过期任务或切换LIVE。市场PID365182/看板PID2685709未变，PG/
+Redis/CH/nginx保持运行。看板本机上游overview HTTP200/362ms且无error；
+公网未认证请求HTTP401，属于保留认证边界，不能声称外部未登录也200。
+实际进程白名单仍quant40/6000ms/retry3、S3 100/25000ms、TV16/4000ms、idle100。
+
+重启后实际批次S3 COMPLETED/100条/14.865s，quant40条/5.519–5.809s；三源
+hint路径READY、arrival路径BOUNDED_ARRIVAL_HEAD。量化仍有CANDLE_ARCHIVE_STALE/
+ZERO_ATR，保持显式诊断而非涂成全绿；未让一个标的陈旧导致停止整个消费。
+本机有界EXPLAIN：S3 first63条0.250ms/90blocks、retry空页0.032ms/2blocks，
+内层Limit→目标partial IndexOnlyScan，外层Sort仅物理小页，不是历史全表排序。
+随后自然S3批次100条/14.811s出现1次POSITION_WAIT/
+STRATEGY_FACTS_EXISTING_POSITION，failure_counts=[]且整批COMPLETED，线上
+已观察到精确的新分类及其它信号继续处理。同期量化仍有真实陈旧异常，未一并
+隐藏。自然成交证据为本次修复迭代内的KMNO/VVV两单，不是最终诊断重启后
+强制制造的新成交，也不代表策略盈利已验证。
