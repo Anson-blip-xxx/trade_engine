@@ -345,8 +345,10 @@ class CandidateProducer:
         self.registry.resolve_entry(deployment)
         builder_policy, sizing_policy, config = _policies(deployment)
         with self._measure("catalog_ms"):
-            catalog = self.catalog.snapshot(config["catalog_max_age_ms"])
-        rules = _rules(catalog["contracts"].get(snapshot["symbol"]), snapshot["symbol"])
+            catalog = self.catalog.snapshot_contract(
+                snapshot["symbol"], config["catalog_max_age_ms"]
+            )
+        rules = _rules(catalog["contract"], snapshot["symbol"])
         try:
             with self._measure("market_read_ms"):
                 frame = self.market.read_latest(

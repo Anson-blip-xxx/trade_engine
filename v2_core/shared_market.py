@@ -227,6 +227,23 @@ class Catalog:
     def read(self, max_age_ms):
         return self.snapshot(max_age_ms)["contracts"]
 
+    def snapshot_contract(self, target, max_age_ms):
+        """A detached contract, with the same whole-row proof and fresh clock.
+
+        A targeted read is not a weaker validation path. A new/changed catalog
+        must first pass the complete original canonical/digest validation;
+        only a proven identical current PG row may return just its target.
+        """
+        symbol(target)
+        if self._immutable_row_cache:
+            return self._row_snapshot(max_age_ms, target=target)
+        snapshot = self.snapshot(max_age_ms)
+        return {
+            "observed_at_ms": snapshot["observed_at_ms"],
+            "contract": snapshot["contracts"].get(target),
+            "digest": snapshot["digest"],
+        }
+
     def snapshot(self, max_age_ms):
         if self._immutable_row_cache:
             return self._row_snapshot(max_age_ms)
@@ -262,7 +279,7 @@ class Catalog:
             self._verified_catalog = (encoded, fingerprint)
         return {"observed_at_ms": row[0], "contracts": row[1], "digest": row[2]}
 
-    def _row_snapshot(self, max_age_ms):
+    def _row_snapshot(self, max_age_ms, *, target=None):
         """Revalidate the current PG row, without retransmitting unchanged JSON.
 
         The stored catalog digest alone is NOT a change detector. PostgreSQL
@@ -276,6 +293,13 @@ class Catalog:
 
         previous = self._verified_row
         row_hash, claimed_digest = (None, None) if previous is None else previous[:2]
+        # The projection comes from the very same materialized current row as
+        # its proof. No listing object or permission is served from a memo.
+        projection = (
+            ",CASE WHEN reuse THEN contracts->%s::text ELSE NULL END"
+            if target is not None
+            else ""
+        )
         with self.connect() as c:
             row = c.execute(
                 "WITH catalog_row_proof AS MATERIALIZED ("
@@ -285,8 +309,11 @@ class Catalog:
                 "checked AS MATERIALIZED (SELECT *, "
                 "coalesce(row_hash=%s AND digest=%s,false) AS reuse FROM catalog_row_proof) "
                 "SELECT observed_at_ms,digest,row_hash,reuse,"
-                "CASE WHEN reuse THEN NULL ELSE contracts END FROM checked",
-                (self.environment, row_hash, claimed_digest),
+                "CASE WHEN reuse THEN NULL ELSE contracts END"
+                + projection
+                + " FROM checked",
+                (self.environment, row_hash, claimed_digest)
+                + (() if target is None else (target,)),
             ).fetchone()
         if row is None or not 0 <= self.clock() - row[0] <= max_age_ms:
             raise ValueError("CONTRACT_CATALOG_STALE")
@@ -297,7 +324,7 @@ class Catalog:
                 or row[4] is not None
             ):
                 raise ValueError("CONTRACT_CATALOG_CORRUPT")
-            data = json.loads(previous[2])
+            data = json.loads(previous[2]) if target is None else row[5]
         else:
             data = row[4]
             encoded = canonical(data)
@@ -310,6 +337,10 @@ class Catalog:
                 self._verified_row = (row[2], fingerprint, encoded)
             else:
                 self._verified_row = None
+            if target is not None:
+                data = data.get(target)
+        if target is not None:
+            return {"observed_at_ms": row[0], "contract": data, "digest": row[1]}
         return {"observed_at_ms": row[0], "contracts": data, "digest": row[1]}
 
 

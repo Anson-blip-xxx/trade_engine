@@ -107,11 +107,13 @@ def producer_case(monkeypatch):
         ),
     )
     producer.registry = SimpleNamespace(resolve_entry=lambda *_args: None)
-    producer.catalog = SimpleNamespace(
-        snapshot=lambda *_args: record(
-            "catalog", {"contracts": {"BTCUSDT": {}}, "observed_at_ms": 60000}
-        )
-    )
+
+    def snapshot_contract(target, max_age_ms):
+        assert target == "BTCUSDT"
+        assert max_age_ms == 60000
+        return record("catalog", {"contract": {}, "observed_at_ms": 60000})
+
+    producer.catalog = SimpleNamespace(snapshot_contract=snapshot_contract)
     deployment = SimpleNamespace(mode="ACTIVE")
     monkeypatch.setattr(
         producer_module,

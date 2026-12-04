@@ -27,6 +27,8 @@ VERSION = "trend-15m-structure-v1"
 TIMEFRAME_MINUTES = 15
 WIDTH = TIMEFRAME_MINUTES * MINUTE
 REQUIRED_BARS = 90
+_MIN_PRICE = Decimal("1e-18")
+_MINUTE_FIELDS = frozenset({"t", "o", "h", "l", "c", "v", "tbv"})
 CONTRACT = {
     "input_interval": "1m",
     "bar_semantics": "UTC_ALIGNED_CLOSED_TIME_BARS",
@@ -138,56 +140,62 @@ def build_trend_structure(bars, *, symbol, environment, closed_at_ms):
     if not isinstance(bars, (list, tuple)) or not 1 <= len(bars) <= 1440:
         raise ValueError("TREND_STRUCTURE_HISTORY_BOUND")
     with localcontext(Context(prec=60, rounding=ROUND_HALF_EVEN)):
-        normalized, parsed_minutes, taker = [], [], {}
+        normalized, parsed_minutes = [], []
         numeric_cache = {}
 
         def parsed_number(value):
             # Repeated OHLC/taker strings are common in a minute cache. Domain
             # validation is identical for each occurrence of the exact value;
             # caching it does not skip per-bar time, OHLC or flow validation.
+            # Keep the original string/int as key, NOT Decimal equality: 1.0
+            # and 1.00 have different normalized text in the input digest.
+            # The cache is local and bounded by six values per input minute.
             if type(value) not in (str, int):
-                return decimal(value)
-            if value not in numeric_cache:
-                numeric_cache[value] = decimal(value)
-            return numeric_cache[value]
+                number = decimal(value)
+                return number, format(number, "f")
+            cached = numeric_cache.get(value)
+            if cached is None:
+                number = decimal(value)
+                cached = number, format(number, "f")
+                numeric_cache[value] = cached
+            return cached
 
         for index, row in enumerate(bars):
-            if not isinstance(row, dict) or set(row) != {
-                "t",
-                "o",
-                "h",
-                "l",
-                "c",
-                "v",
-                "tbv",
-            }:
+            if not isinstance(row, dict) or set(row) != _MINUTE_FIELDS:
                 raise ValueError("TREND_STRUCTURE_BAR_FIELDS")
             opened = milliseconds(row["t"])
             if opened != closed_at_ms - (len(bars) - index) * MINUTE:
                 raise ValueError("TREND_STRUCTURE_MINUTE_SEQUENCE")
-            numbers = {
-                key: parsed_number(row[key]) for key in ("o", "h", "l", "c", "v", "tbv")
-            }
-            buy = numbers["tbv"]
-            if not 0 <= buy <= numbers["v"]:
+            # Decode every field in the original order before checking the
+            # same per-minute relationships. Fixed local values avoid two
+            # temporary numeric dictionaries per minute; no validation skips.
+            opened_price, opened_text = parsed_number(row["o"])
+            high, high_text = parsed_number(row["h"])
+            low, low_text = parsed_number(row["l"])
+            close, close_text = parsed_number(row["c"])
+            volume, volume_text = parsed_number(row["v"])
+            buy, buy_text = parsed_number(row["tbv"])
+            if not 0 <= buy <= volume:
                 raise ValueError("TREND_STRUCTURE_TAKER_VOLUME")
-            if not (
-                Decimal("1e-18") <= numbers["l"] <= numbers["o"] <= numbers["h"]
-                and numbers["l"] <= numbers["c"] <= numbers["h"]
-            ):
+            if not (_MIN_PRICE <= low <= opened_price <= high and low <= close <= high):
                 raise ValueError("TREND_STRUCTURE_OHLC")
             normalized.append(
                 {
                     "t": opened,
-                    **{key: format(value, "f") for key, value in numbers.items()},
+                    "o": opened_text,
+                    "h": high_text,
+                    "l": low_text,
+                    "c": close_text,
+                    "v": volume_text,
+                    "tbv": buy_text,
                 }
             )
-            parsed_minutes.append({"t": opened, **numbers})
-            taker[opened] = buy
+            # Same field order as the validated source: t, o, h, l, c, v, tbv.
+            parsed_minutes.append((opened, opened_price, high, low, close, volume, buy))
         # Same UTC aggregation as quant_indicators.aggregate_minutes. This
         # operates on the already fully validated Decimals instead of reparsing
         # 1440 normalized string bars. Partial edge buckets never enter a Bar.
-        first_complete = (-parsed_minutes[0]["t"] % WIDTH) // MINUTE
+        first_complete = (-parsed_minutes[0][0] % WIDTH) // MINUTE
         complete = []
         for index in range(
             first_complete,
@@ -197,12 +205,12 @@ def build_trend_structure(bars, *, symbol, environment, closed_at_ms):
             group = parsed_minutes[index : index + TIMEFRAME_MINUTES]
             complete.append(
                 Bar(
-                    group[0]["t"],
-                    group[0]["o"],
-                    max(bar["h"] for bar in group),
-                    min(bar["l"] for bar in group),
-                    group[-1]["c"],
-                    sum((bar["v"] for bar in group), Decimal(0)),
+                    group[0][0],
+                    group[0][1],
+                    max(bar[2] for bar in group),
+                    min(bar[3] for bar in group),
+                    group[-1][4],
+                    sum((bar[5] for bar in group), Decimal(0)),
                 )
             )
         selected = complete[-REQUIRED_BARS:]
@@ -253,10 +261,10 @@ def build_trend_structure(bars, *, symbol, environment, closed_at_ms):
             min(bar.l for bar in prior20),
         )
         mean_volume = sum((bar.v for bar in prior20), Decimal(0)) / 20
-        buy_volume = sum(
-            (taker[current.t + i * MINUTE] for i in range(TIMEFRAME_MINUTES)),
-            Decimal(0),
-        )
+        # The final aggregation group is exactly the current completed bar;
+        # source minutes were proved contiguous above. Keep the same 15-value
+        # oldest-first sum, without a duplicate timestamp -> taker dictionary.
+        buy_volume = sum((bar[6] for bar in group), Decimal(0))
         values = {
             "open": current.o,
             "high": current.h,

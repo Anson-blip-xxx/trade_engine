@@ -87,7 +87,7 @@ def test_release_source_dropin_is_work_capacity_not_trading_permission(monkeypat
     )
     assert ports.job_args[0].entries_enabled is False
     assert ports.job_args[0].source_batches == (
-        ("quant", 40, 6000),
+        ("quant", 100, 6000),
         ("tv_bridge", 16, 4000),
         ("s3", 400, 25000),
     )

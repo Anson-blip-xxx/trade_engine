@@ -294,9 +294,11 @@ def producer_scene(monkeypatch, error, *, refresh=None, catalog_valid=True):
         def __init__(self, *_a):
             pass
 
-        def snapshot(self, _age):
+        def snapshot_contract(self, target, max_age_ms):
+            assert target == "BTCUSDT"
+            assert max_age_ms == 60000
             calls.append("CATALOG")
-            return {"contracts": {"BTCUSDT": {"valid": catalog_valid}}}
+            return {"contract": {"valid": catalog_valid}}
 
     def rules(row, target):
         calls.append("RULES")

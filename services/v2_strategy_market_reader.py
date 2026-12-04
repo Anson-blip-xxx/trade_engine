@@ -67,6 +67,7 @@ def _encode_bars(bars):
 def _validate_bars(bars, closed_at_ms):
     if type(bars) is not list or not 1 <= len(bars) <= _MAX_MINUTES:
         raise ValueError("CANDLE_HISTORY_INCOMPLETE")
+    count = len(bars)
     # One validation only, keyed by the exact original string. Never retain
     # market facts across reads or skip per-row relationships/time checks. Once
     # full, uncached values still take the complete original decimal validator.
@@ -82,19 +83,41 @@ def _validate_bars(bars, closed_at_ms):
 
     with localcontext(Context(prec=60, rounding=ROUND_HALF_EVEN)):
         for index, row in enumerate(bars):
+            # A dict's key view retains exact set equality without allocating
+            # another set for every minute. Check the time before numeric
+            # fields, as before; no row may borrow another row's validation.
+            if type(row) is not dict or row.keys() != _BAR_FIELDS:
+                raise ValueError("CANDLE_ARCHIVE_BAR_INVALID")
+            timestamp = row["t"]
             if (
-                type(row) is not dict
-                or set(row) != _BAR_FIELDS
-                or type(row["t"]) is not int
-                or row["t"] != closed_at_ms - (len(bars) - index) * MINUTE
-                or not 0 <= row["t"] <= 2**53 - 1
-                or any(type(row[key]) is not str for key in _NUMERIC_FIELDS)
+                type(timestamp) is not int
+                or timestamp != closed_at_ms - (count - index) * MINUTE
+                or not 0 <= timestamp <= 2**53 - 1
+            ):
+                raise ValueError("CANDLE_ARCHIVE_BAR_INVALID")
+            opened, high, low, close, volume, taker = (
+                row["o"],
+                row["h"],
+                row["l"],
+                row["c"],
+                row["v"],
+                row["tbv"],
+            )
+            if (
+                type(opened) is not str
+                or type(high) is not str
+                or type(low) is not str
+                or type(close) is not str
+                or type(volume) is not str
+                or type(taker) is not str
             ):
                 raise ValueError("CANDLE_ARCHIVE_BAR_INVALID")
             try:
-                opened, high, low, close, volume = (
-                    number(row[key]) for key in ("o", "h", "l", "c", "v")
-                )
+                opened = number(opened)
+                high = number(high)
+                low = number(low)
+                close = number(close)
+                volume = number(volume)
                 # Exactly the quant_indicators.Bar price/volume contract; the
                 # temporary Bar object added no evidence and was discarded.
                 if (
@@ -102,7 +125,7 @@ def _validate_bars(bars, closed_at_ms):
                     or volume < 0
                 ):
                     raise ValueError("CANDLE_ARCHIVE_BAR_INVALID")
-                taker = number(row["tbv"])
+                taker = number(taker)
                 if not 0 <= taker <= volume:
                     raise ValueError("CANDLE_ARCHIVE_BAR_INVALID")
             except (ArithmeticError, ValueError):

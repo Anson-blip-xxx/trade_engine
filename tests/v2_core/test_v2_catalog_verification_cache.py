@@ -263,8 +263,8 @@ def test_producer_reuses_catalog_only_within_its_own_job(monkeypatch):
             self.calls = []
             made.append(self)
 
-        def snapshot(self, age):
-            self.calls.append(age)
+        def snapshot_contract(self, target, age):
+            self.calls.append((target, age))
             raise ReachedCatalog
 
     monkeypatch.setattr(producer_module, "Catalog", ProbeCatalog)
@@ -314,6 +314,7 @@ def test_producer_reuses_catalog_only_within_its_own_job(monkeypatch):
         now_ms=100000,
         environment="SANDBOX",
         snapshot={
+            "symbol": "BTCUSDT",
             "signal": "TREND_UP_LONG",
             "observed_at": 99000,
             "expires_at_ms": 101000,
@@ -322,5 +323,5 @@ def test_producer_reuses_catalog_only_within_its_own_job(monkeypatch):
     for _ in range(2):
         with pytest.raises(ReachedCatalog):
             first.prepare(str(uuid4()))
-    assert first.catalog.calls == [1000, 1000]
+    assert first.catalog.calls == [("BTCUSDT", 1000), ("BTCUSDT", 1000)]
     assert second.catalog.calls == []
