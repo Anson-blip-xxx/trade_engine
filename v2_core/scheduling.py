@@ -1392,10 +1392,30 @@ class StrategyScheduler:
                         )
                         lane_args += (worker.runtime._now(), worker.runtime._now())
                     lane_order += "THEN 0 ELSE 1 END,"
-                    # Preserve first-attempt priority and historical recovery,
-                    # then give both live lanes a share. A hot prefix cannot
-                    # starve the rotating tail, nor can tail retries hide late
-                    # first attempts committed behind the cursor. The persisted
+                    if not history_turn:
+                        # Head/rotation are discovery fairness hints, not a
+                        # reason for a later deadline to jump an earlier live
+                        # first attempt supplied only by the bounded index.
+                        # Use the original deadline within that first-attempt
+                        # class; equal deadlines still keep lane fairness below.
+                        # History and market-retry reservations retain their
+                        # preceding sort keys and canonical eligibility checks.
+                        lane_order += (
+                            "CASE WHEN t.signal_id=ANY(%s::uuid[]) AND t.attempts=0 "
+                            "AND (s.snapshot->>'observed_at')::bigint<=%s "
+                            "AND (s.snapshot->>'expires_at_ms')::bigint>%s "
+                            "THEN (s.snapshot->>'expires_at_ms')::bigint "
+                            "ELSE NULL END ASC NULLS LAST,"
+                        )
+                        lane_args += (
+                            claim_page["live_ids"],
+                            worker.runtime._now(),
+                            worker.runtime._now(),
+                        )
+                    # Within equal first-attempt deadlines, preserve both live
+                    # lanes' share. A hot prefix cannot starve the rotating tail
+                    # at the same deadline, nor can tail retries hide late first
+                    # attempts committed behind the cursor. The persisted
                     # preference also alternates single-attempt disposable jobs.
                     live_lane = (
                         "live_head_ids"

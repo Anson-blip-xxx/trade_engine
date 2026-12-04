@@ -1132,3 +1132,53 @@ digest不变。最近3分钟13次管理CLEAR，exits/protection/recovery均CLEAR
 逐一存在、普通挂单为空；没有手工交易。新controller ACTIVE以来查询未见新
 OPEN intent，因此本轮验收证明输入消费/判断与持仓管理，不声称新版本已验证
 新的自然开仓成交或盈利；此前SPK实际成交属于a92版本，不能移花接木。
+
+## 2026-12-04 首次领取到期优先级倒置（修复验收另记）
+
+用户15:24后要求检查再次阻塞，并随后授权修复后直接重启。现场先只读检查，
+不以进程active证明消费健康。route53 ACTIVE/blockers=[]，management同绑定
+exits/protection/recovery连续CLEAR；行情约395–405更新/min，528标的近3分钟
+均有更新尝试，但严格90秒新鲜覆盖仅320–440。数据库快照无Lock等待或>3秒
+活动查询。历史清理仍独立5秒QueryCanceled，磁盘约67GiB可用，不当作此次
+已证明的交易队列根因。
+
+15:27:23最近3分钟S3固定1015个到达ID，930已尝试，另有10个已经过期且
+attempts=0。15:27:48滚动窗口里剩6个只是旧4个离开取样范围，不是恢复；
+15:28:22按原10个固定ID查询仍全部attempts=0、leaseNULL、无receipt/candidate。
+其中7条TREND_DOWN（VET/BAN/RVN/HYPER/EUL/VANA/HOT），3条LOW_VOL
+（THE/ZRO/GALA）。原expiry为15:25:30，received_at为15:24:43–15:25:02，
+到达时剩27.3–46.3秒，并非入口已过期。quant两窗口1056条均已尝试，当前
+15:15窗528条的6个stale在25秒后变NO_SETUP，证明不是全部消费者停摆。
+
+10条任务已于15:24:57.579–15:25:08.111可领取；队列source/environment/expiry
+与原始信号完全一致，hint能力READY。固定同expiry组347条中337条attempts=1、
+10条为0；通过持久化ACK上界/receipt保守证明15:25:12前至少248条已经处理，
+剩余最多99条可容纳于first-hint100条页。与此同时25条更晚expiry15:26:30的
+新任务在15:25:30前被领取。KSM 1e333271-a315-543a-b8dd-9432694976a7到达
+15:25:13.029，持久NO_SETUP_VOLUME及next_attempt_at15:25:23.734证明ACK不晚
+于该时间；HOT cd66c4be-ec73-5955-8af2-8dc021e1fb79到达15:24:43.746、due为
+15:24:57.579，仍未尝试。此处不通过倒减假定5秒重试间隔推断精确首次时间。
+
+根因：bounded claim先比较live/history、当前首次，再比较head/rotating页偏好，
+最后才比较expiry。因此hint中旧高UUID任务会输给新低UUID页内任务。现场批次
+15:24:57.546–15:25:22.070处理200条（180当前首次/20历史），4次刷新、hint
+一直READY，既非未发现，也非期间程序停止；单纯提高配置不能纠正此排序。
+
+本次最小修复范围：当前首次尝试先按原expiry排序，再作同expiry页轮换；保留
+原有显式history与market retry配额、物理候选页上限、due/lease/账户/TTL校验。
+不改变交易判断或持仓风控，不追补已过期10条，不同时调整源批量或重启行情。
+长批次轮转与滚动行情新鲜度仍需后续持续负载观察，不能因修复一个反例而宣称
+未来所有负载均无延迟。发布前后固定窗口验收结果待追加。
+
+发布前QA：先在旧代码复现红灯，8次领取中4次错误选择更晚截止任务
+（`/tmp/v2-data-qa.9NozQx`，2.03秒）。修复仅在非history轮、当前首次类别内
+增加原始expiry排序，放在head/rotation偏好前；市场重试保留优先级仍在其前。
+第一轮10文件联合QA为187通过/1失败（253.69秒，`/tmp/v2-data-qa.yCbSjM`）：
+新持续到达fixture只有400条历史，却要求第五个物理页也有恢复份额；修正为600
+条提供充足历史页，不放宽生产页上限、不修改生产行为迎合测试。最终332项
+全部通过（85.67秒，`/tmp/v2-data-qa.9GGPhT`），含10项新EDF回归、三个来源、
+持续5个可重建job/新到达、同截止轮转、显式行情重试与历史份额、租约/未来due/
+future observed/恰好到期，以及真实typed entry job/runtime/worker和部署隔离。
+加前轮181项既有调度回归，共513项不同测试通过；不把首次fixture失败计为通过。
+全部隔离QA数据库确认停机后已回收，未连接运行库进行测试写入。独立审查、
+ruff/format/py_compile/git diff检查通过。
