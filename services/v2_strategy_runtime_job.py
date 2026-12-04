@@ -19,6 +19,7 @@ from services.v2_execution_guard import create_execution_guard
 from services.v2_management_runtime import ManagementBinding
 from services.v2_strategy_catalog_scan import scan_catalog_cycle
 from services.v2_strategy_entry_job import (
+    S3_ENTRY_MAX_BATCH,
     EntryJobSpec,
     entry_transaction,
     run_entry_work,
@@ -52,6 +53,7 @@ class StrategyJobConfig:
     dispatch_busy_retry_ms: int = 100
     certified_market_cache: bool = False
     quant_market_retry_rank: bool = False
+    account_read_workers: int = 1
 
     def __post_init__(self):
         if (
@@ -60,6 +62,8 @@ class StrategyJobConfig:
             or type(self.entries_enabled) is not bool
             or type(self.certified_market_cache) is not bool
             or type(self.quant_market_retry_rank) is not bool
+            or type(self.account_read_workers) is not int
+            or not 1 <= self.account_read_workers <= 2
             or type(self.selected_leverage) is not int
             or self.selected_leverage not in {2, 3, 5}
             or type(self.scan_limit) is not int
@@ -89,7 +93,7 @@ class StrategyJobConfig:
                 or item[0] not in {"quant", "tv_bridge", "s3"}
                 or item[0] in sources
                 or type(item[1]) is not int
-                or not 1 <= item[1] <= (200 if item[0] == "s3" else 100)
+                or not 1 <= item[1] <= (S3_ENTRY_MAX_BATCH if item[0] == "s3" else 100)
                 or type(item[2]) is not int
                 or not 100 <= item[2] <= 60000
             ):
@@ -153,7 +157,7 @@ def typed_entry_ports_for(tenant, target, values):
                     f"V2_TYPED_{prefix}_BATCH_LIMIT",
                     batch_limit,
                     1,
-                    200 if source == "s3" else 100,
+                    S3_ENTRY_MAX_BATCH if source == "s3" else 100,
                 ),
                 bounded_setting(
                     f"V2_TYPED_{prefix}_BATCH_BUDGET_MS", batch_budget, 100, 60000
@@ -198,6 +202,7 @@ def typed_entry_ports_for(tenant, target, values):
         ),
         certified_market_cache=certified_cache == "true",
         quant_market_retry_rank=retry_rank == "true",
+        account_read_workers=bounded_setting("V2_TYPED_ACCOUNT_READ_WORKERS", 1, 1, 2),
     )
     return EntryPorts(
         binding, typed_runtime_job, (config,), ("quant", "tv_bridge", "s3")
@@ -469,7 +474,9 @@ def _batch_diagnostic(result, source):
             failures[(stage, code)] += 1
         signals = result.get("signals")
         status = result.get("status")
-        processed_bound = 200 if type(source) is str and source == "s3" else 100
+        processed_bound = (
+            S3_ENTRY_MAX_BATCH if type(source) is str and source == "s3" else 100
+        )
         payload = {
             "component": "typed-entry-batch",
             "source": source
@@ -827,6 +834,7 @@ def _real_producer(connect, *, config, source, stop, guard, reader, private):
         selected_leverage=config.selected_leverage,
         read_timeout_ms=3000,
         collection_timeout_ms=25000,
+        read_workers=config.account_read_workers,
         stop=stop,
     )
     write = entry_transaction(connect, binding=binding, guard=guard, stop=stop)

@@ -69,6 +69,7 @@ def test_release_source_dropin_is_work_capacity_not_trading_permission(monkeypat
         "V2_TYPED_TV_BATCH_BUDGET_MS",
         "V2_TYPED_S3_BATCH_LIMIT",
         "V2_TYPED_S3_BATCH_BUDGET_MS",
+        "V2_TYPED_ACCOUNT_READ_WORKERS",
         "V2_TYPED_S3_HISTORY_RECOVERY_EVERY",
         "V2_ENTRY_IDLE_MS",
     }
@@ -88,7 +89,7 @@ def test_release_source_dropin_is_work_capacity_not_trading_permission(monkeypat
     assert ports.job_args[0].source_batches == (
         ("quant", 40, 6000),
         ("tv_bridge", 16, 4000),
-        ("s3", 200, 25000),
+        ("s3", 400, 25000),
     )
     assert values["V2_ENTRY_IDLE_MS"] == "100"
     assert ports.job_args[0].quant_retry_every == 3
@@ -96,6 +97,7 @@ def test_release_source_dropin_is_work_capacity_not_trading_permission(monkeypat
     assert ports.job_args[0].dispatch_busy_budget_ms == 4000
     assert ports.job_args[0].dispatch_busy_retry_ms == 100
     assert ports.job_args[0].selected_leverage == 2
+    assert ports.job_args[0].account_read_workers == 2
 
 
 class Rows:
@@ -852,11 +854,12 @@ SOURCE_BATCHES = (("quant", 20, 6000), ("tv_bridge", 16, 4000), ("s3", 64, 12000
 @pytest.mark.parametrize(
     "source,count,bound",
     [
-        ("s3", 200, 200),
-        ("s3", 201, 200),
+        ("s3", 200, 400),
+        ("s3", 400, 400),
+        ("s3", 401, 400),
         ("quant", 200, 100),
         ("tv_bridge", 200, 100),
-        ("s3", 100, 200),
+        ("s3", 100, 400),
     ],
 )
 def test_batch_diagnostic_source_count_bound(capsys, source, count, bound):
@@ -885,11 +888,12 @@ def test_s3_history_share_requires_bounded_integer(bad):
         replace(configuration(), s3_history_recovery_every=bad)
 
 
-def test_s3_capacity_keeps_generic_and_other_sources_unchanged(monkeypatch):
+@pytest.mark.parametrize("limit", [200, 400])
+def test_s3_capacity_keeps_generic_and_other_sources_unchanged(monkeypatch, limit):
     config = source_port_config(
         monkeypatch,
         {
-            "V2_TYPED_S3_BATCH_LIMIT": "200",
+            "V2_TYPED_S3_BATCH_LIMIT": str(limit),
             "V2_TYPED_S3_BATCH_BUDGET_MS": "25000",
             "V2_TYPED_S3_HISTORY_RECOVERY_EVERY": "10",
         },
@@ -900,7 +904,7 @@ def test_s3_capacity_keeps_generic_and_other_sources_unchanged(monkeypatch):
     assert config.source_batches == (
         ("quant", 40, 20000),
         ("tv_bridge", 40, 20000),
-        ("s3", 200, 25000),
+        ("s3", limit, 25000),
     )
 
 
@@ -916,6 +920,27 @@ def source_port_config(monkeypatch, values):
     monkeypatch.setattr(managed, "private_for", forbidden)
     monkeypatch.setattr(module, "_market_client", forbidden)
     return module.typed_entry_ports_for(binding.tenant_id, target, values).job_args[0]
+
+
+@pytest.mark.parametrize("value,expected", [(None, 1), ("1", 1), ("2", 2)])
+def test_account_read_concurrency_is_bounded_opt_in(monkeypatch, value, expected):
+    values = {} if value is None else {"V2_TYPED_ACCOUNT_READ_WORKERS": value}
+    config = source_port_config(monkeypatch, values)
+    assert config.account_read_workers == expected
+    assert config.entries_enabled is False
+    assert pickle.loads(pickle.dumps(config)) == config
+
+
+@pytest.mark.parametrize("value", [True, 2, "0", "3", "２", "1.5", ""])
+def test_account_read_concurrency_rejects_invalid_environment(monkeypatch, value):
+    with pytest.raises(ValueError, match="TYPED_ENTRY_BATCH_CONFIG_INVALID"):
+        source_port_config(monkeypatch, {"V2_TYPED_ACCOUNT_READ_WORKERS": value})
+
+
+@pytest.mark.parametrize("value", [True, "2", 0, 3, 2.0, None])
+def test_account_read_concurrency_requires_exact_bounded_config(value):
+    with pytest.raises(ValueError, match="TYPED_STRATEGY_JOB_CONFIG_REQUIRED"):
+        replace(configuration(), account_read_workers=value)
 
 
 @pytest.mark.parametrize(
@@ -1017,7 +1042,7 @@ def test_partial_source_batch_configuration_falls_back_field_by_field(monkeypatc
     "suffix,value",
     [
         ("LIMIT", "0"),
-        ("LIMIT", "201"),
+        ("LIMIT", "401"),
         ("LIMIT", "1.5"),
         ("LIMIT", True),
         ("BUDGET_MS", "99"),
@@ -1066,6 +1091,7 @@ def test_source_batch_parent_budget_reserves_dispatch_headroom(monkeypatch, pref
         (("quant", True, 6000), *SOURCE_BATCHES[1:]),
         (("quant", 0, 6000), *SOURCE_BATCHES[1:]),
         (("quant", 101, 6000), *SOURCE_BATCHES[1:]),
+        (*SOURCE_BATCHES[:2], ("s3", 401, 25000)),
         (("quant", 20.0, 6000), *SOURCE_BATCHES[1:]),
         (("quant", 20, 99), *SOURCE_BATCHES[1:]),
         (("quant", 20, 60001), *SOURCE_BATCHES[1:]),

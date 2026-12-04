@@ -33,6 +33,9 @@ from v2_core.strategy_signal_admission import StrategySignalAdmission
 from v2_core.strategy_signal_window import deployment_history_page, history_progress
 
 _SOURCES = frozenset({"s2", "s3", "tv_bridge", "quant"})
+# Throughput ceiling only: time checks, the outer process deadline, four physical
+# claim pages, stop-on-plan, lease ownership and admission fences are unchanged.
+S3_ENTRY_MAX_BATCH = 400
 _COMPLETE = frozenset({"PREPARED", "EXISTING_ORDER", "IGNORED", "EXPIRED"})
 _NO_SETUP_REASONS = TYPED_NO_SETUP_REASONS
 
@@ -246,7 +249,9 @@ def run_entry_work(
         budget_ms,
         history_page_size,
         history_budget_ms,
-        max_limit=200 if deployment_window is True and source == "s3" else 100,
+        max_limit=S3_ENTRY_MAX_BATCH
+        if deployment_window is True and source == "s3"
+        else 100,
     )
     strategy_identifier(producer)
     if (

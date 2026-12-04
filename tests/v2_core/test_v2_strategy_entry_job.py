@@ -77,7 +77,8 @@ def run(fenced, selected, **overrides):
         ("tv_bridge", True, False),
     ],
 )
-def test_expanded_count_is_only_typed_s3(fenced, source, window, allowed):
+@pytest.mark.parametrize("limit", [200, 400])
+def test_expanded_count_is_only_typed_s3(fenced, source, window, allowed, limit):
     selected = case(fenced)
     selected.stop.set()
     if allowed:
@@ -87,14 +88,14 @@ def test_expanded_count_is_only_typed_s3(fenced, source, window, allowed):
                 selected,
                 source=source,
                 deployment_window=window,
-                limit=200,
+                limit=limit,
                 history_recovery_every=10,
             )["reason"]
             == "STRATEGY_ENTRY_STOPPED"
         )
     else:
         with pytest.raises(ValueError, match="STRATEGY_ENTRY_JOB_BOUNDS_REQUIRED"):
-            run(fenced, selected, source=source, deployment_window=window, limit=200)
+            run(fenced, selected, source=source, deployment_window=window, limit=limit)
     spec = EntryJobSpec(
         selected.binding,
         selected.deployment.instance_id,
@@ -104,7 +105,7 @@ def test_expanded_count_is_only_typed_s3(fenced, source, window, allowed):
         tuple(selected.registry.plan_schemas),
     )
     with pytest.raises(ValueError, match="STRATEGY_ENTRY_JOB_BOUNDS_REQUIRED"):
-        replace(spec, limit=200)
+        replace(spec, limit=limit)
 
 
 @pytest.mark.parametrize(

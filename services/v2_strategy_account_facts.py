@@ -15,6 +15,7 @@ The final admission still rechecks capital under the account and route locks.
 import json
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from decimal import ROUND_CEILING, Decimal
@@ -323,6 +324,7 @@ class SandboxStrategyAccountFacts:
         pg_statement_timeout_ms=1000,
         stop=None,
         monotonic=time.monotonic,
+        read_workers=1,
     ):
         if type(scope) is not AccountScope or (
             scope.exchange,
@@ -349,6 +351,8 @@ class SandboxStrategyAccountFacts:
             raise ValueError("STRATEGY_FACTS_TIMEOUT_BOUNDS_REQUIRED")
         if stop is not None and not callable(getattr(stop, "is_set", None)):
             raise TypeError("STRATEGY_FACTS_STOP_REQUIRED")
+        if type(read_workers) is not int or not 1 <= read_workers <= 2:
+            raise ValueError("STRATEGY_FACTS_READ_WORKERS_INVALID")
         self.connect, self.request, self.public = connect, request, public_market
         self.scope = AccountScope(**asdict(scope))
         self.clock, self.monotonic, self.stop = clock_ms, monotonic, stop
@@ -358,11 +362,14 @@ class SandboxStrategyAccountFacts:
             collection_timeout_ms,
         )
         self.pg_statement_timeout_ms = pg_statement_timeout_ms
+        self.read_workers = read_workers
         self._verified, self._busy = None, False
         self._validate_transports()
 
     def _validate_transports(self):
         request, public = self.request, self.public
+        if type(self.read_workers) is not int or not 1 <= self.read_workers <= 2:
+            raise ValueError("STRATEGY_FACTS_READ_WORKERS_INVALID")
         if (
             type(request) is not BinanceSignedTransport
             or type(public) is not BinancePublicMarket
@@ -436,6 +443,24 @@ class SandboxStrategyAccountFacts:
             return self._collect(state, deployment, frame)
         finally:
             self._busy = False
+
+    def _pair(self, read, left, right):
+        """At most two independent GETs; never outlive this collection.
+
+        Each transport owns its socket and acquires its own durable quota.
+        Position reads still bracket every wave. No transaction is held here,
+        and exceptions escape only after both started workers have joined.
+        Socket deadlines are not a DNS bound: the enclosing process owner is
+        still required to terminate/reap a non-cooperative reader on timeout.
+        """
+        if self.read_workers == 1:
+            return read(*left), read(*right)
+        with ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="v2-strategy-facts"
+        ) as pool:
+            first = pool.submit(read, *left)
+            second = pool.submit(read, *right)
+            return first.result(), second.result()
 
     def _collect(self, state, deployment, frame):
         self._validate_transports()
@@ -517,10 +542,20 @@ class SandboxStrategyAccountFacts:
 
         before, _ = signed("/fapi/v3/positionRisk", {})
         before = _positions(before, target)
-        raw_account, account_at = signed("/fapi/v3/account", {})
-        config, config_at = signed("/fapi/v1/accountConfig", {})
+        (raw_account, account_at), (config, config_at) = self._pair(
+            signed, ("/fapi/v3/account", {}), ("/fapi/v1/accountConfig", {})
+        )
         account = _account(raw_account, config)
-        symbol_config, symbol_at = signed("/fapi/v1/symbolConfig", {"symbol": target})
+        if self.read_workers == 1:
+            symbol_config, symbol_at = signed(
+                "/fapi/v1/symbolConfig", {"symbol": target}
+            )
+        else:
+            (symbol_config, symbol_at), (brackets, brackets_at) = self._pair(
+                signed,
+                ("/fapi/v1/symbolConfig", {"symbol": target}),
+                ("/fapi/v1/leverageBracket", {"symbol": target}),
+            )
         configs = symbol_config if type(symbol_config) is list else [symbol_config]
         if (
             len(configs) != 1
@@ -531,7 +566,10 @@ class SandboxStrategyAccountFacts:
         max_notional = decimal_text(
             amount(configs[0].get("maxNotionalValue"), positive=True)
         )
-        brackets, brackets_at = signed("/fapi/v1/leverageBracket", {"symbol": target})
+        if self.read_workers == 1:
+            brackets, brackets_at = signed(
+                "/fapi/v1/leverageBracket", {"symbol": target}
+            )
         brackets = _brackets(brackets, target)
         if catalog is None:
             exchange, filters_at = public("/fapi/v1/exchangeInfo", {})
@@ -539,8 +577,11 @@ class SandboxStrategyAccountFacts:
         else:
             filters_at = catalog["observed_at_ms"]
             rules = _rules(catalog["contracts"].get(target), target)
-        premium, premium_at = public("/fapi/v1/premiumIndex", {"symbol": target})
-        book, book_read_at = public("/fapi/v1/ticker/bookTicker", {"symbol": target})
+        (premium, premium_at), (book, book_read_at) = self._pair(
+            public,
+            ("/fapi/v1/premiumIndex", {"symbol": target}),
+            ("/fapi/v1/ticker/bookTicker", {"symbol": target}),
+        )
         if (
             type(premium) is not dict
             or premium.get("symbol") != target
