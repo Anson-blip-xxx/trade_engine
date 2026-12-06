@@ -36,6 +36,7 @@ const draw = value => {context.snapshot=value;run('renderHealth(snapshot)');};
 const start = () => {const pending=run('refreshExecutionHealth(state.data)');return {pending,request:requests.at(-1),timer:timerId};};
 const finish = async (job,value,ok=true) => {job.request.resolve({ok,json:async()=>value});await job.pending;};
 const view = () => ({text:get('health-status').textContent,tone:get('health-status').className,html:get('health-list').innerHTML});
+const checkSummary = html => html.match(/id="execution-health-heading">执行与保护<\/h3><span class="([^"]+)">([^<]+)<\/span>/)?.slice(1);
 const observe = async (value) => {const job=start();await finish(job,value);return view();};
 (async()=>{
   const first=snapshot();select(first);draw(first);
@@ -46,17 +47,28 @@ const observe = async (value) => {const job=start();await finish(job,value);retu
   for (const [reason,expected] of Object.entries(explanations)) {
     const result=await observe(report('A',1,'WAITING',reason));
     assert.equal(result.tone,'health-waiting');assert(result.html.includes(expected));
+    assert.deepEqual(checkSummary(result.html),['health-observed','已观测']);
     assert.doesNotMatch(result.text,/阻塞|正常/);
   }
   let result=await observe(report('A',1,'OBSERVED','SAMPLE_OBSERVED'));
   assert.equal(result.tone,'health-observed');assert.match(result.text,/已获取当前执行证据/);
   assert.doesNotMatch(result.text,/全链路正常|禁止开仓|已禁用/);
   assert.match(result.html,/不代表全队列/);assert.match(result.html,/不保证成交/);
+  assert.match(result.html,/个别样本异常不等于全局停机/);
   assert.match(result.html,/无法证明处理及时性/);
 
   // A real source/management fault wins even when every other source has no recent signals.
   const blocked=report();blocked.sources[1].status='BLOCKED';blocked.sources[1].reason='SAMPLE_MISSED';
-  result=await observe(blocked);assert.equal(result.tone,'negative');assert.match(result.text,/阻塞/);
+  result=await observe(blocked);assert.equal(result.tone,'negative');assert.match(result.text,/发现执行或消费异常/);
+  assert.doesNotMatch(result.text,/执行或保护环节有阻塞|全局停机/);
+  assert.deepEqual(checkSummary(result.html),['health-observed','已观测']);
+  // The execution/protection heading aggregates only its three checks, in priority order.
+  const checkPriority=report();checkPriority.checks.management.status='WAITING';
+  result=await observe(checkPriority);assert.deepEqual(checkSummary(result.html),['health-waiting','等待中']);
+  checkPriority.checks.strategy.status='UNKNOWN';
+  result=await observe(checkPriority);assert.deepEqual(checkSummary(result.html),['health-unknown','未知']);
+  checkPriority.checks.route.status='BLOCKED';
+  result=await observe(checkPriority);assert.deepEqual(checkSummary(result.html),['negative','需处理']);
   const protection=report();protection.checks.management.status='BLOCKED';protection.checks.management.reason='MANAGEMENT_BLOCKED';
   result=await observe(protection);assert.equal(result.tone,'negative');assert.match(result.html,/保护或退出环节阻塞/);
   first.health[0].payload.active=['SETTLEMENT_OVERDUE'];first.health[0].payload.findings={POSITION_SAFETY_BLOCKED:{count:1}};

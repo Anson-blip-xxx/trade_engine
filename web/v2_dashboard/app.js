@@ -27,7 +27,7 @@ const executionReasons = {
   HEALTH_EVIDENCE_MISSING:'业务检查证据缺失（HEALTH_EVIDENCE_MISSING）', HEALTH_EVIDENCE_STALE:'业务检查证据过期',
   HEALTH_SCOPE_INVALID:'业务检查账户范围无法确认', HEALTH_MODE_INVALID:'业务检查模式无法确认', RUNTIME_MODE_UNCONFIRMED:'运行模式尚未确认', EXECUTION_ACCOUNT_UNCONFIRMED:'当前执行账户尚未确认'
 };
-const executionStatusNames = {OBSERVED:'已观测', WAITING:'等待中', BLOCKED:'有阻塞', UNKNOWN:'未知'};
+const executionStatusNames = {OBSERVED:'已观测', WAITING:'等待中', BLOCKED:'需处理', UNKNOWN:'未知'};
 const executionTone = (value) => ({OBSERVED:'health-observed',WAITING:'health-waiting',BLOCKED:'negative',UNKNOWN:'health-unknown'}[value] || 'health-unknown');
 const executionReason = (value) => typeof value === 'string' && Object.prototype.hasOwnProperty.call(executionReasons,value) ? executionReasons[value] : '具体原因尚未确认';
 const freshEvidence = (value, now=Date.now(), maxAge=60000) => Number.isFinite(value) && value > 0 && value <= now+5000 && now-value <= maxAge;
@@ -227,7 +227,7 @@ function renderHealth(data) {
     summary='执行路由有阻塞 · '+(execution.status === 'UNKNOWN' ? '独立执行证据未知' : '查看诊断');
     tone='negative';
   } else if (typed) {
-    summary={OBSERVED:'已获取当前执行证据 · 查看保护与各来源状态',WAITING:'执行观测：等待条件满足 · 查看各来源原因',BLOCKED:'执行或保护环节有阻塞 · 查看诊断',UNKNOWN:'执行证据未知 · 开仓链路仍待核验'}[execution.status];
+    summary={OBSERVED:'已获取当前执行证据 · 查看保护与各来源状态',WAITING:'执行观测：等待条件满足 · 查看各来源原因',BLOCKED:'发现执行或消费异常 · 查看具体原因',UNKNOWN:'执行证据未知 · 开仓链路仍待核验'}[execution.status];
     tone=executionTone(execution.status);
     if (businessUnknown && execution.status !== 'UNKNOWN') summary+=' · 业务检查证据未知';
   } else {
@@ -239,8 +239,10 @@ function renderHealth(data) {
   let executionHtml='';
   if (typed) {
     const checks=execution.checks || {};
+    const checkStatuses=['route','strategy','management'].map(key=>checks[key]?.status || 'UNKNOWN');
+    const checksStatus=['BLOCKED','UNKNOWN','WAITING','OBSERVED'].find(status=>checkStatuses.includes(status)) || 'UNKNOWN';
     const cards=execution.sources.length ? execution.sources : ['tv_bridge','s3','quant'].map(source=>({source,status:'UNKNOWN',reason:execution.reason,counts:null}));
-    executionHtml=`<section class="health-section" aria-labelledby="execution-health-heading"><div class="health-section-heading"><h3 id="execution-health-heading">执行与保护</h3><span class="${executionTone(execution.status)}">${esc(executionStatusNames[execution.status])}</span></div>${execution.reason ? `<p class="health-note">${esc(executionReason(execution.reason))}</p>` : ''}<div class="health-checks">${executionCheckCard('执行路由',checks.route)}${executionCheckCard('策略部署',checks.strategy)}${executionCheckCard('保护与退出',checks.management)}</div></section><section class="health-section" aria-labelledby="source-health-heading"><h3 id="source-health-heading">各来源消费观测</h3><div class="health-sources">${cards.map(executionSourceCard).join('')}</div><p class="health-note">最近有界样本不代表全队列；样本无法证明处理及时性或当时的执行代际，也不保证成交。此处展示诊断证据，不改变交易许可。</p></section>`;
+    executionHtml=`<section class="health-section" aria-labelledby="execution-health-heading"><div class="health-section-heading"><h3 id="execution-health-heading">执行与保护</h3><span class="${executionTone(checksStatus)}">${esc(executionStatusNames[checksStatus])}</span></div>${execution.reason ? `<p class="health-note">${esc(executionReason(execution.reason))}</p>` : ''}<div class="health-checks">${executionCheckCard('执行路由',checks.route)}${executionCheckCard('策略部署',checks.strategy)}${executionCheckCard('保护与退出',checks.management)}</div></section><section class="health-section" aria-labelledby="source-health-heading"><h3 id="source-health-heading">各来源消费观测</h3><div class="health-sources">${cards.map(executionSourceCard).join('')}</div><p class="health-note">最近有界样本不代表全队列；个别样本异常不等于全局停机。样本无法证明处理及时性或当时的执行代际，也不保证成交。此处展示诊断证据，不改变交易许可。</p></section>`;
   }
   const labels = {ORDER_PROGRESS_STALLED:'订单推进超时',SETTLEMENT_OVERDUE:'平仓后结算超时',SIGNAL_CONSUMPTION_LAG:'信号消费延迟',PIPELINE_ENTRY_BLOCKED:'开仓链路持续阻塞',POSITION_SAFETY_BLOCKED:'保护 / 退出环节阻塞',CAPITAL_DRAWDOWN_HALT:'累计风控硬停，禁止自动解锁'};
   const business = health.length ? health.map(({account_id,payload:h}) => {
