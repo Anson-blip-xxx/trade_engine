@@ -1,4 +1,4 @@
-const state = { data: null, filter: "all", search: "", detailGeneration: 0, page: 1 };
+const state = { data: null, filter: "all", search: "", detailGeneration: 0, executionGeneration: 0, page: 1 };
 const $ = (id) => document.getElementById(id);
 const workspace = window.Atlas;
 const showTab = workspace?.tabs(["overview", "trades", "signals", "health"], "overview") || (() => {});
@@ -10,6 +10,93 @@ const atMs = (value) => value ? at(Number(value)) : "—";
 const held = (trade) => Number(trade.open_qty) > Number(trade.close_qty);
 const sourceName = (source) => ({tv_bridge:"TradingView",s3:"S3",quant:"QUANT · 量化候选"}[source] || source || "未知来源");
 const status = (trade) => trade.settled_at ? "已结算" : held(trade) ? "持仓中" : trade.status === "CANCELLED" ? "已取消" : trade.status === "REJECTED" ? "已拒绝" : "处理中";
+const executionStatuses = new Set(['OBSERVED', 'WAITING', 'BLOCKED', 'UNKNOWN']);
+const executionReasons = {
+  LOADING:'正在独立读取执行证据', OBSERVATION_TIMEOUT:'执行证据读取超时', OBSERVATION_UNAVAILABLE:'执行证据暂不可用', OBSERVATION_INVALID:'执行证据无法核验',
+  EVIDENCE_STALE:'执行证据缺失、过期或时钟异常', CONTEXT_MISMATCH:'执行账户或代际已变化，等待新证据', INVALID_RESPONSE:'执行证据格式未确认',
+  SAMPLE_OBSERVED:'最近样本已观察到消费记录', NO_SETUP:'策略条件未满足', MARKET_WAIT:'等待行情数据', SAMPLE_MISSED:'样本存在未处理或过期记录',
+  NO_RECENT_SIGNALS:'采样窗口内无新信号', WAITING_ATTEMPT:'已有信号，等待消费尝试', SAMPLE_INVALID:'样本证据无法确认', STRATEGY_WAIT:'策略或消费条件等待', TERMINAL_OR_NON_ENTRY:'已有结束记录或非开仓事件，处理时效待核验', CONTROL_WAIT:'执行控制状态等待，尚不要求开仓消费', STRATEGY_INACTIVE:'策略尚未启用开仓消费', ROUTE_INACTIVE:'执行路由尚未开放新开仓消费',
+  RISK_REJECTED:'风控拒绝', BACKLOG_RETRY:'样本处理异常，等待重试', ORDER_PENDING:'订单正在提交，等待结果', ORDER_RECONCILIATION_REQUIRED:'订单结果尚待核对', ORDER_REJECTED:'样本订单已被拒绝',
+  STRATEGY_DEPLOYMENT_MISSING:'策略部署证据缺失', STRATEGY_DEPLOYMENT_INVALID:'策略部署证据无效', STRATEGY_SCOPE_UNCONFIRMED:'当前策略消费范围尚未确认',
+  STRATEGY_ACTIVE:'当前策略部署已确认', STRATEGY_DRAINING:'策略正在退出旧仓位', STRATEGY_OFF:'策略已关闭，等待启用', STRATEGY_SHADOW:'策略仅观察，尚未参与执行',
+  MANAGEMENT_COMPLETED:'最近管理周期已完成', MANAGEMENT_IN_PROGRESS:'管理周期正在执行', MANAGEMENT_BLOCKED:'保护或退出环节阻塞',
+  MANAGEMENT_STALE:'保护管理证据过期', MANAGEMENT_BINDING_MISMATCH:'保护管理与当前执行绑定不符', MANAGEMENT_HISTORY_MISMATCH:'保护管理记录无法核对',
+  MANAGEMENT_INVALID:'保护管理证据无效', MANAGEMENT_MISSING:'保护管理证据缺失',
+  ROUTE_ACTIVE:'当前路由处于执行状态', ROUTE_STARTING:'执行路由正在启动', ROUTE_DRAINING:'执行路由正在退出旧仓位',
+  ROUTE_BLOCKED:'执行路由阻塞', ROUTE_STOPPED:'执行路由已停止', ROUTE_CONTEXT_MISMATCH:'执行路由上下文已变化', ROUTE_MISSING:'执行路由证据缺失', ROUTE_INVALID:'执行路由证据无效', ROUTE_BINDING_MISMATCH:'执行路由与当前账户绑定版本不符', ROUTE_BINDING_INVALID:'执行路由的账户绑定版本或启用状态无效',
+  HEALTH_EVIDENCE_MISSING:'业务检查证据缺失（HEALTH_EVIDENCE_MISSING）', HEALTH_EVIDENCE_STALE:'业务检查证据过期',
+  HEALTH_SCOPE_INVALID:'业务检查账户范围无法确认', HEALTH_MODE_INVALID:'业务检查模式无法确认', RUNTIME_MODE_UNCONFIRMED:'运行模式尚未确认', EXECUTION_ACCOUNT_UNCONFIRMED:'当前执行账户尚未确认'
+};
+const executionStatusNames = {OBSERVED:'已观测', WAITING:'等待中', BLOCKED:'有阻塞', UNKNOWN:'未知'};
+const executionTone = (value) => ({OBSERVED:'health-observed',WAITING:'health-waiting',BLOCKED:'negative',UNKNOWN:'health-unknown'}[value] || 'health-unknown');
+const executionReason = (value) => typeof value === 'string' && Object.prototype.hasOwnProperty.call(executionReasons,value) ? executionReasons[value] : '具体原因尚未确认';
+const freshEvidence = (value, now=Date.now(), maxAge=60000) => Number.isFinite(value) && value > 0 && value <= now+5000 && now-value <= maxAge;
+const sameExecutionAccount = (expected, actual) => Boolean(expected && actual && typeof expected.registry_id === 'string' && expected.registry_id && Number.isSafeInteger(expected.epoch) && expected.registry_id === actual.registry_id && expected.epoch === actual.epoch);
+function clearExecutionHealth() {
+  ++state.executionGeneration;
+  state.executionController?.abort();
+  state.executionController = null;
+  state.executionEvidence = null;
+}
+function currentExecutionHealth(snapshot, now=Date.now()) {
+  const evidence = state.executionEvidence;
+  const unknown = reason => ({status:'UNKNOWN',reason,checks:{},sources:[]});
+  if (!evidence || evidence.snapshot !== snapshot) return unknown('LOADING');
+  if (!evidence.result) return unknown(evidence.reason);
+  const result = evidence.result;
+  if (!sameExecutionAccount(snapshot.execution_account,result.execution_account)) return unknown('CONTEXT_MISMATCH');
+  const maxAge = Number.isFinite(result.max_age_ms) && result.max_age_ms > 0 ? Math.min(result.max_age_ms,60000) : 60000;
+  if (!freshEvidence(result.observed_at_ms,now,maxAge)) return unknown('EVIDENCE_STALE');
+  if (result.schema !== 'execution-health-v1' || !executionStatuses.has(result.status) || !result.checks || !Array.isArray(result.sources)) return unknown('INVALID_RESPONSE');
+  const checks = {};
+  for (const key of ['route','strategy','management']) {
+    const value = result.checks[key];
+    checks[key] = value && executionStatuses.has(value.status) && freshEvidence(value.observed_at_ms,now,maxAge)
+      ? value : {status:'UNKNOWN',reason:'EVIDENCE_STALE'};
+  }
+  const sources = ['tv_bridge','s3','quant'].map(source => {
+    const matches = result.sources.filter(value => value?.source === source);
+    const value = matches[0];
+    return matches.length === 1 && executionStatuses.has(value.status) && freshEvidence(value.observed_at_ms,now,maxAge)
+      ? value : {source,status:'UNKNOWN',reason:'EVIDENCE_STALE',counts:null};
+  });
+  const statuses = [...Object.values(checks),...sources].map(value=>value.status);
+  const effective = result.status === 'BLOCKED' || statuses.includes('BLOCKED') ? 'BLOCKED'
+    : result.status === 'UNKNOWN' || statuses.includes('UNKNOWN') ? 'UNKNOWN'
+    : result.status === 'WAITING' || statuses.includes('WAITING') ? 'WAITING' : 'OBSERVED';
+  return {...result,status:effective,checks,sources};
+}
+async function refreshExecutionHealth(snapshot) {
+  clearExecutionHealth();
+  const generation = state.executionGeneration;
+  const controller = new AbortController();
+  state.executionController = controller;
+  state.executionEvidence = {snapshot,result:null,reason:'LOADING'};
+  const current = () => state.data === snapshot && state.executionGeneration === generation && state.executionController === controller;
+  if (state.data === snapshot) renderHealth(snapshot);
+  const timeout = setTimeout(() => {
+    if (!current()) return;
+    state.executionEvidence = {snapshot,result:null,reason:'OBSERVATION_TIMEOUT'};
+    controller.abort();
+    renderHealth(snapshot);
+  },7000);
+  try {
+    const response = await fetch('/api/execution-health',{cache:'no-store',signal:controller.signal});
+    if (!response.ok) throw new Error('execution evidence unavailable');
+    const result = await response.json();
+    if (!current() || controller.signal.aborted) return;
+    state.executionEvidence = {snapshot,result,reason:null};
+    renderHealth(snapshot);
+  } catch {
+    if (current() && !controller.signal.aborted) {
+      state.executionEvidence = {snapshot,result:null,reason:'OBSERVATION_UNAVAILABLE'};
+      renderHealth(snapshot);
+    }
+  } finally {
+    clearTimeout(timeout);
+    if (state.executionController === controller) state.executionController = null;
+  }
+}
 function renderMetrics(data) {
   const account=data.execution_account;
   $("account-alias").textContent=account?.alias || '未确认当前账户';
@@ -106,24 +193,67 @@ function signalObservation(o) {
 function renderSignals(data) {
   $("signal-list").innerHTML = data.signals.length ? data.signals.map((s) => `<div class="signal"><div class="signal-top"><strong>${esc(s.symbol)}</strong><span class="signal-source">${esc(sourceName(s.source))}</span></div><div class="signal-event">${esc(s.signal)}</div><div class="signal-time">触发 ${atMs(s.observed_at_ms)} · 收到 ${at(s.received_at)}${s.strength ? " · 强度 "+esc(s.strength):""}</div><div class="signal-time">${s.observations ? s.observations.map(signalObservation).join("<br>") : (s.decisions || []).map(d=>esc(d.outcome)+" · "+esc(d.reason)).join("<br>") || "等待处理"}</div></div>`).join("") : '<div class="placeholder">暂无近期信号</div>';
 }
+function executionCheckCard(title, check={status:'UNKNOWN',reason:'EVIDENCE_STALE'}) {
+  const observed = freshEvidence(check.observed_at_ms) ? ` · 检查于 ${atMs(check.observed_at_ms)}` : '';
+  const evidence = Number.isSafeInteger(check.evidence_at_ms) && check.evidence_at_ms >= 0 && check.evidence_at_ms <= Date.now()+5000 ? `<div class="health-note">管理证据时间 ${atMs(check.evidence_at_ms)} · UTC+8</div>` : '';
+  return `<article class="health-check"><div class="health-check-heading"><h4>${esc(title)}</h4><span class="${executionTone(check.status)}">${esc(executionStatusNames[check.status] || '未知')}</span></div><p>${esc(executionReason(check.reason))}</p><div class="health-note">当前账户与执行代际${observed}</div>${evidence}</article>`;
+}
+function executionSourceCard(source) {
+  const name = ['tv_bridge','s3','quant'].includes(source.source) ? sourceName(source.source) : '未知来源';
+  const countLabels = {sampled:'采样',attempted:'尝试',receipts:'回执',orders:'订单',filled:'有成交订单',market_wait:'行情等待',no_setup:'条件未满足',risk_rejected:'风控拒绝',retry_error:'等待重试',order_pending:'订单提交中',order_unknown:'订单结果待核对',order_rejected:'订单拒绝',pending_live:'等待领取',processing:'处理中',expected_wait:'策略等待',non_entry:'非开仓信号',ignored:'已忽略回执',expired:'已过期回执',missed:'未处理 / 过期',unknown:'未知'};
+  const counts = source.counts && typeof source.counts === 'object' ? Object.entries(countLabels)
+    .filter(([key])=>Number.isSafeInteger(source.counts[key]) && source.counts[key] >= 0 && (['sampled','attempted','receipts','orders','filled'].includes(key) || source.counts[key] > 0))
+    .map(([key,label])=>`<span>${label} <strong>${num(source.counts[key],0)}</strong></span>`).join('') : '';
+  const coverage = source.coverage;
+  const scope = coverage?.scope === 'CURRENT_CONSUMER_SAMPLE' ? '当前账户与策略消费方的最近样本' : '样本覆盖范围未知';
+  const range = freshEvidence(coverage?.to_ms) && Number.isSafeInteger(coverage?.from_ms) && coverage.from_ms >= 0 && coverage.from_ms <= coverage.to_ms ? `${atMs(coverage.from_ms)} ～ ${atMs(coverage.to_ms)} · ` : '';
+  const limit = Number.isSafeInteger(source.limit) && source.limit > 0 ? `每来源最多 ${num(source.limit,0)} 条` : '采样上限未知';
+  const truncated = source.truncated === true ? ' · 更早记录未纳入' : source.truncated === false ? ' · 本次样本未截断' : '';
+  return `<article class="health-source"><div class="health-check-heading"><h4>${esc(name)}</h4><span class="${executionTone(source.status)}">${esc(executionStatusNames[source.status] || '未知')}</span></div><p>${esc(executionReason(source.reason))}</p><div class="health-counts">${counts || '<span>样本计数未知</span>'}</div><div class="health-note">${scope}<br>${range}${limit}${truncated}</div></article>`;
+}
 function renderHealth(data) {
-  const health=data.health || [], stale=health.some(x=>!Number.isFinite(x.payload?.observed_at_ms) || Date.now()-x.payload.observed_at_ms>60000 || x.payload.observed_at_ms>Date.now()+5000);
-  const observation=data.health_observation, unknown=observation?.status === "UNKNOWN";
-  const partial=observation?.status === "PARTIAL" || health.some(x=>x.payload?.runtime_mode === "TYPED_STRATEGY");
+  const health=data.health || [], now=Date.now(), stale=health.some(x=>!freshEvidence(x.payload?.observed_at_ms,now));
+  const observation=data.health_observation, unknown=observation?.status === 'UNKNOWN';
+  const typed=observation?.status === 'PARTIAL' || observation?.runtime_mode === 'TYPED_STRATEGY' || health.some(x=>x.payload?.runtime_mode === 'TYPED_STRATEGY');
   const affected=health.some(x=>(x.payload?.active || []).length || Object.keys(x.payload?.findings || {}).length);
-  $("health-status").textContent=!health.length || stale || unknown ? "链路检查未知 / 数据缺失或过期" : affected ? "链路检查有待处理事项" : partial ? "新策略：局部业务观测，开仓链路仍待核验" : "本次链路检查未发现超时异常";
-  $("health-status").className=!health.length || stale || unknown || partial || affected ? "negative" : "";
-  const labels = {ORDER_PROGRESS_STALLED:"订单推进超时",SETTLEMENT_OVERDUE:"平仓后结算超时",SIGNAL_CONSUMPTION_LAG:"信号消费延迟",PIPELINE_ENTRY_BLOCKED:"开仓链路持续阻塞",POSITION_SAFETY_BLOCKED:"保护 / 退出环节阻塞",CAPITAL_DRAWDOWN_HALT:"累计风控硬停，禁止自动解锁"};
-  $("health-list").innerHTML = (data.health || []).length ? data.health.map(({account_id,payload:h}) => {
-    const stale = !Number.isFinite(h.observed_at_ms) || Date.now()-h.observed_at_ms > 60000 || h.observed_at_ms > Date.now()+5000;
-    const active = h.active || [], findings = h.findings || {};
-    const title = stale || unknown ? "检查数据过期 / 状态未知" : active.length ? "需要处理："+active.map(x=>labels[x] || x).join("、") : Object.keys(findings).length ? "发现异常，正在持续性确认" : partial ? "已观测业务项未发现异常；不代表新策略链路正常" : "本次检查未发现超时异常";
-    const rows = Object.entries(findings).map(([code,detail]) => `<details class="detail-row"><summary>${esc(labels[code] || code)}</summary><pre>${esc(JSON.stringify(detail,null,2))}</pre></details>`).join("") +
-      (Object.keys(h.expected_waits || {}).length ? `<details class="detail-row"><summary>正常风控等待：冷却、容量或已有仓位</summary><pre>${esc(JSON.stringify(h.expected_waits,null,2))}</pre></details>` : "") +
-      (h.capital ? `<div class="detail-row">资金风险状态：${esc(h.capital.recovery?.mode || "ACTIVE")} · 试运行次数 ${num(h.capital.recovery?.attempts || 0,0)} · 风险系数 ${esc(h.capital.factor)}</div>` : "");
-    const scope=partial ? '<div class="detail-row">新策略观测仅覆盖订单、残留平仓、结算和资金；当前执行代际与候选消费尚未核验，不使用旧策略健康记录补齐。</div>' : "";
-    return `<div class="detail-row"><strong class="${stale || unknown || partial || active.length ? "negative" : ""}">${esc(title)}</strong><div>${esc(account_id)} · 检查于 ${atMs(h.observed_at_ms)} · UTC+8</div>${scope}${rows}</div>`;
-  }).join("") : `<div class="placeholder">当前执行账户没有已核验的新鲜健康证据，不能据此认定交易健康。${observation?.reason ? " · "+esc(observation.reason) : ""}</div>`;
+  const execution=currentExecutionHealth(data,now);
+  const businessUnknown=!health.length || stale || unknown;
+  const routeBlocked=['BLOCKED','STOPPED'].includes(data.execution_account?.phase) || (data.execution_account?.blockers || []).length > 0;
+  let summary, tone;
+  if (affected && (typed || !businessUnknown)) {
+    summary='业务链路有待处理事项'+(stale || unknown ? ' · 当前检查证据未知' : '');
+    tone='negative';
+  } else if (typed && routeBlocked) {
+    summary='执行路由有阻塞 · '+(execution.status === 'UNKNOWN' ? '独立执行证据未知' : '查看诊断');
+    tone='negative';
+  } else if (typed) {
+    summary={OBSERVED:'已获取当前执行证据 · 查看保护与各来源状态',WAITING:'执行观测：等待条件满足 · 查看各来源原因',BLOCKED:'执行或保护环节有阻塞 · 查看诊断',UNKNOWN:'执行证据未知 · 开仓链路仍待核验'}[execution.status];
+    tone=executionTone(execution.status);
+    if (businessUnknown && execution.status !== 'UNKNOWN') summary+=' · 业务检查证据未知';
+  } else {
+    summary=businessUnknown ? '链路检查未知 / 数据缺失或过期' : '本次链路检查未发现超时异常';
+    tone=businessUnknown ? 'negative' : '';
+  }
+  $('health-status').textContent=summary;
+  $('health-status').className=tone;
+  let executionHtml='';
+  if (typed) {
+    const checks=execution.checks || {};
+    const cards=execution.sources.length ? execution.sources : ['tv_bridge','s3','quant'].map(source=>({source,status:'UNKNOWN',reason:execution.reason,counts:null}));
+    executionHtml=`<section class="health-section" aria-labelledby="execution-health-heading"><div class="health-section-heading"><h3 id="execution-health-heading">执行与保护</h3><span class="${executionTone(execution.status)}">${esc(executionStatusNames[execution.status])}</span></div>${execution.reason ? `<p class="health-note">${esc(executionReason(execution.reason))}</p>` : ''}<div class="health-checks">${executionCheckCard('执行路由',checks.route)}${executionCheckCard('策略部署',checks.strategy)}${executionCheckCard('保护与退出',checks.management)}</div></section><section class="health-section" aria-labelledby="source-health-heading"><h3 id="source-health-heading">各来源消费观测</h3><div class="health-sources">${cards.map(executionSourceCard).join('')}</div><p class="health-note">最近有界样本不代表全队列；样本无法证明处理及时性或当时的执行代际，也不保证成交。此处展示诊断证据，不改变交易许可。</p></section>`;
+  }
+  const labels = {ORDER_PROGRESS_STALLED:'订单推进超时',SETTLEMENT_OVERDUE:'平仓后结算超时',SIGNAL_CONSUMPTION_LAG:'信号消费延迟',PIPELINE_ENTRY_BLOCKED:'开仓链路持续阻塞',POSITION_SAFETY_BLOCKED:'保护 / 退出环节阻塞',CAPITAL_DRAWDOWN_HALT:'累计风控硬停，禁止自动解锁'};
+  const business = health.length ? health.map(({account_id,payload:h}) => {
+    const itemStale = !freshEvidence(h.observed_at_ms,now);
+    const active = h.active || [], findings = h.findings || {}, hasFindings=Object.keys(findings).length > 0;
+    const title = active.length ? '需要处理：'+active.map(x=>labels[x] || '未识别业务异常').join('、') : hasFindings ? '发现异常，正在持续性确认' : itemStale || unknown ? '检查数据过期 / 状态未知' : typed ? '已观测业务项未发现异常；执行与消费证据见上方分项' : '本次检查未发现超时异常';
+    const rows = Object.entries(findings).map(([code,detail]) => `<details class="detail-row"><summary>${esc(labels[code] || '未识别业务异常')}</summary><pre>${esc(JSON.stringify(detail,null,2))}</pre></details>`).join('') +
+      (Object.keys(h.expected_waits || {}).length ? `<details class="detail-row"><summary>正常风控等待：冷却、容量或已有仓位</summary><pre>${esc(JSON.stringify(h.expected_waits,null,2))}</pre></details>` : '') +
+      (h.capital ? `<div class="detail-row">资金风险状态：${esc(h.capital.recovery?.mode || 'ACTIVE')} · 试运行次数 ${num(h.capital.recovery?.attempts || 0,0)} · 风险系数 ${esc(h.capital.factor)}</div>` : '');
+    const scope=typed ? '<p class="health-note">业务检查覆盖订单、残留平仓、结算和资金；不使用旧策略健康记录补齐。执行路由与消费样本使用上方独立证据。</p>' : '';
+    return `<div class="detail-row"><strong class="${active.length || hasFindings ? 'negative' : itemStale || unknown ? 'health-unknown' : ''}">${esc(title)}</strong><div>${esc(account_id)} · 检查于 ${Number.isFinite(h.observed_at_ms) ? atMs(h.observed_at_ms) : '未知'} · UTC+8${itemStale || unknown ? ' · 当前状态未知' : ''}</div>${scope}${rows}</div>`;
+  }).join('') : `<div class="placeholder">当前执行账户没有已核验的新鲜业务检查证据。${observation?.reason ? ' · '+esc(executionReason(observation.reason)) : ''}</div>`;
+  $('health-list').innerHTML=executionHtml+(typed ? '<section class="health-section"><h3>业务检查</h3>'+business+'</section>' : business);
 }
 function detailItem(label,value) { return `<div class="detail-item"><label>${esc(label)}</label><span>${esc(value)}</span></div>`; }
 function detailSection(title,body) { return `<section class="detail-section"><h3>${esc(title)}</h3>${body}</section>`; }
@@ -168,13 +298,16 @@ async function refresh() {
     const response = await fetch("/api/overview",{cache:"no-store",signal:controller.signal});
     if (!response.ok) throw new Error("unavailable");
     const next=await response.json();
-    if(state.data?.execution_account?.epoch!==next.execution_account?.epoch) closeTrade();
+    if(!sameExecutionAccount(state.data?.execution_account,next.execution_account)) closeTrade();
+    clearExecutionHealth();
     state.data = next;
     $("error").hidden=true;
     renderMetrics(state.data); renderAccounting(state.data); renderChart(state.data); renderPositions(state.data); renderTrades(state.data); renderSignals(state.data); renderHealth(state.data);
     void refreshFunnel(next);
+    void refreshExecutionHealth(next);
   } catch {
     state.funnelController?.abort();
+    clearExecutionHealth();
     state.data=null; closeTrade();
     for(const id of ['pnl','open','intents','winrate','settled','asof','chart-value']) $(id).textContent='—';
     for(const id of ['daily-report','signal-funnel','position-list','trade-rows','signal-list','health-list']) $(id).replaceChildren();
@@ -182,7 +315,7 @@ async function refresh() {
     $("position-count").textContent='未知'; $("trade-count").textContent='未知';
     $("execution-account").textContent='执行账户状态不可用，已隐藏旧统计';
     $("account-alias").textContent='当前账户未知';
-    $("health-status").textContent='链路检查未知'; workspace?.describe(null,"SANDBOX","执行状态未知");
+    $("health-status").textContent='链路检查未知'; $("health-status").className='health-unknown'; workspace?.describe(null,"SANDBOX","执行状态未知");
     $("trade-prev").disabled=true;$("trade-next").disabled=true;
     $("error").hidden=false;
   }
@@ -198,5 +331,5 @@ $("drawer").addEventListener("cancel",closeTrade);
 $("drawer-close").addEventListener("click",closeTrade); $("drawer-shade").addEventListener("click",closeTrade);
 document.addEventListener("keydown",(event)=>{if(event.key==="Escape") closeTrade();});
 $("refresh").addEventListener("click",refresh); $("retry").addEventListener("click",refresh);
-function tick(){ $("clock").textContent=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false}).format(new Date())+" CST"; }
+function tick(){ $("clock").textContent=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false}).format(new Date())+" CST"; if(state.data) renderHealth(state.data); }
 tick(); setInterval(tick,1000); refresh(); setInterval(refresh,30000);

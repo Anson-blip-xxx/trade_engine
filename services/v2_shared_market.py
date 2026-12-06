@@ -682,72 +682,63 @@ class SharedMarketHub:
         prepared = []
         deadline = started + policy.cycle_budget_ms
         collection_started = self.monotonic()
-        # Do not prepare the entire batch before the first GET. Cold archive
-        # reads can otherwise spend every cycle on planning and never advance
-        # even the first symbol. Each bounded chunk completes before the next.
-        for offset in range(0, len(batch), self.collect_workers):
-            plans = []
-            for target in batch[offset : offset + self.collect_workers]:
+        if self.collect_workers == 1:
+            for target in batch:
                 if self.stop_requested() or self.monotonic() >= deadline:
                     break
                 try:
-                    if self.collect_workers == 1:
-                        prepared.append(self.candles.prepare(target, observed))
-                    else:
-                        plans.append(self.candles.plan_read(target, observed))
+                    prepared.append(self.candles.prepare(target, observed))
                 except Exception as exc:  # noqa: BLE001 - safe diagnostic code only
                     reason = diagnostic_code(exc)
                     self._head(target, 0, "RETRY", reason)
                     results.append(
                         {"symbol": target, "status": "RETRY", "reason": reason}
                     )
-            tail = False
-            if plans:
-                from services.v2_market_parallel_reads import collect_reads
+        else:
+            from services.v2_market_parallel_reads import collect_reads
 
-                read_now = self.monotonic()
-                # Preserve the serial path's soft-cycle semantics: an already
-                # admitted plan gets one finite read opportunity, even if CH
-                # planning used the remaining cycle. A tail allows only ONE
-                # symbol, at most 3s of GET time, then ends this cycle; it never
-                # relaxes source freshness or grants new background work.
-                tail = deadline - read_now < 3000
-                reading = plans[:1] if tail else plans
-                fetched = collect_reads(
-                    reading,
-                    self.candles.fetch_read,
-                    workers=self.collect_workers,
-                    deadline_ms=read_now + 3000 if tail else deadline,
-                    clock_ms=self.monotonic,
-                    stop_requested=self.stop_requested,
-                )
-                fetched += [{"reason": "MARKET_COLLECTION_BUDGET"}] * (
-                    len(plans) - len(reading)
-                )
-                for planned, outcome in zip(plans, fetched, strict=True):
-                    target = planned["target"]
-                    reason = outcome.get("reason")
-                    if reason == "MARKET_COLLECTION_BUDGET":
-                        # Unattempted/late reads remain due; do not impose the
-                        # ordinary retry delay on work skipped for fairness.
-                        results.append(
-                            {"symbol": target, "status": "DEFERRED", "reason": reason}
-                        )
-                        continue
-                    try:
-                        if reason is not None:
-                            raise ValueError(reason)
-                        prepared.append(
-                            self.candles.finish_read(planned, outcome["value"])
-                        )
-                    except Exception as exc:  # noqa: BLE001 - isolate malformed/failed symbol
-                        reason = diagnostic_code(exc)
-                        self._head(target, 0, "RETRY", reason)
-                        results.append(
-                            {"symbol": target, "status": "RETRY", "reason": reason}
-                        )
-            if tail or self.stop_requested() or self.monotonic() >= deadline:
-                break
+            plans = {}
+
+            def plan(target):
+                # Only this owner accesses cache/CH/certificates. The bounded
+                # collector starts each planned GET before planning another,
+                # and reuses free slots without waiting for an entire wave.
+                planned = self.candles.plan_read(target, observed)
+                plans[target] = planned
+                return planned
+
+            fetched = collect_reads(
+                batch,
+                self.candles.fetch_read,
+                workers=self.collect_workers,
+                deadline_ms=deadline,
+                clock_ms=self.monotonic,
+                stop_requested=self.stop_requested,
+                plan=plan,
+                tail_ms=3000,
+            )
+            for target, outcome in zip(batch, fetched, strict=True):
+                if self.stop_requested():
+                    break
+                reason = outcome.get("reason")
+                if reason == "MARKET_COLLECTION_BUDGET":
+                    # Unattempted/late reads remain due, without retry delay.
+                    results.append(
+                        {"symbol": target, "status": "DEFERRED", "reason": reason}
+                    )
+                    continue
+                try:
+                    if reason is not None:
+                        raise ValueError(reason)
+                    prepared.append(
+                        self.candles.finish_read(plans[target], outcome["value"])
+                    )
+                except Exception as exc:  # noqa: BLE001 - isolate malformed/failed symbol
+                    reason = diagnostic_code(exc)
+                    self._head(target, 0, "RETRY", reason)
+                    results.append(
+                        {"symbol": target, "status": "RETRY", "reason": reason}
+                    )
         if self.stop_requested():
             return {
                 "status": "STOPPED",

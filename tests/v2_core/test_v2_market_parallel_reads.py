@@ -514,7 +514,7 @@ def test_ending_fanout_fatally_is_not_caught_as_a_retry(monkeypatch):
     assert archive.inserts == [] and "PUBLISH" not in writes
 
 
-def test_each_small_chunk_is_fetched_before_planning_next_chunk(monkeypatch):
+def test_first_get_starts_before_planning_the_rest_of_the_batch(monkeypatch):
     hub, _, _, _, _ = hub_scene(monkeypatch)
     sequence = []
     plan, fetch = hub.candles.plan_read, hub.candles.fetch_read
@@ -529,14 +529,16 @@ def test_each_small_chunk_is_fetched_before_planning_next_chunk(monkeypatch):
 
     hub.candles.plan_read, hub.candles.fetch_read = tracked_plan, tracked_fetch
     assert len(hub.run_once()["results"]) == 5
-    assert [kind for kind, _ in sequence[:4]] == ["PLAN"] * 4
-    assert [kind for kind, _ in sequence[4:8]] == ["GET"] * 4
-    assert [kind for kind, _ in sequence[8:]] == ["PLAN", "GET"]
+    assert sequence[0][0] == "PLAN"
+    assert sequence[1] == ("GET", sequence[0][1])
+    assert [target for kind, target in sequence if kind == "PLAN"] == [
+        target for kind, target in sequence if kind == "GET"
+    ]
 
 
-@pytest.mark.parametrize("plan_ms,plans_per_cycle", [(5000, 2), (8001, 1)])
+@pytest.mark.parametrize("plan_ms", [5000, 8001])
 def test_slow_cold_plans_progress_across_cycles_instead_of_zero_get_starvation(
-    monkeypatch, plan_ms, plans_per_cycle
+    monkeypatch, plan_ms
 ):
     hub, public, archive, _, writes = hub_scene(monkeypatch)
     now = [0]
@@ -557,10 +559,11 @@ def test_slow_cold_plans_progress_across_cycles_instead_of_zero_get_starvation(
         for row in cycle["results"]
         if row["status"] == "CURRENT"
     ]
-    assert len(advanced) == len(set(advanced)) == 2
-    assert len(public.calls) == 2 and len(archive.inserts) == 2
-    assert len(planned) == plans_per_cycle * 2
-    assert writes.count("HEAD") == 2  # DEFERRED plans never receive a retry delay.
+    assert 2 <= len(advanced) == len(set(advanced)) <= 4
+    assert len(public.calls) == len(advanced) and len(archive.inserts) == 2
+    assert len(planned) == len(advanced)
+    assert writes.count("HEAD") == len(advanced)  # No retry delay for DEFERRED.
+    assert all(any(row["status"] == "CURRENT" for row in c["results"]) for c in cycles)
     assert all(
         row["status"] in {"CURRENT", "DEFERRED"}
         for cycle in cycles
@@ -583,17 +586,19 @@ def test_cycle_tail_is_one_bounded_read_without_renewing_source_time(monkeypatch
         return plan(target, observed)
 
     def collect(plans, read, **kwargs):
-        collected.append((len(plans), kwargs["deadline_ms"] - now[0]))
-        assert all(planned["observed"] == 86400000 for planned in plans)
+        collected.append(
+            (len(plans), kwargs["deadline_ms"] - now[0], kwargs["tail_ms"])
+        )
         return real_collect(plans, read, **kwargs)
 
     hub.candles.plan_read = almost_expired_plan
     monkeypatch.setattr(parallel, "collect_reads", collect)
     rows = hub.run_once()["results"]
-    assert collected == [(1, 3000)]
-    assert len(public.calls) == 1
-    assert sum(row["status"] == "CURRENT" for row in rows) == 1
-    assert sum(row["status"] == "DEFERRED" for row in rows) == 3
+    assert collected == [(5, 8000, 3000)]
+    assert len(public.calls) == 3
+    assert all(params["endTime"] == 86399999 for _, params in public.calls)
+    assert sum(row["status"] == "CURRENT" for row in rows) == 3
+    assert sum(row["status"] == "DEFERRED" for row in rows) == 2
 
 
 def test_stop_during_slow_plan_does_not_use_tail_or_write(monkeypatch):

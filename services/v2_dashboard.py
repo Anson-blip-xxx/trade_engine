@@ -147,6 +147,37 @@ class DashboardData:
             conn, account, self.runtime_mode, self.typed_instance
         )
 
+    def execution_health(self):
+        """Optional bounded diagnostics; never part of the trading overview read."""
+        from services.v2_dashboard_execution_health import execution_health
+
+        if self.runtime_mode != "TYPED_STRATEGY":
+            return {
+                "schema": "execution-health-v1",
+                "observed_at_ms": time.time_ns() // 1000000,
+                "execution_account": None,
+                "status": "UNKNOWN",
+                "reason": "TYPED_RUNTIME_NOT_CONFIRMED",
+                "execution_authorized": False,
+                "checks": {},
+                "sources": [],
+            }
+        with self.connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            conn.execute("SET LOCAL jit=off")
+            conn.execute("SET LOCAL max_parallel_workers_per_gather=0")
+            conn.execute("SET LOCAL statement_timeout='1500ms'")
+            conn.execute("SET LOCAL lock_timeout='75ms'")
+            deadline = time.monotonic() + 1.5
+            context = self.context(conn)
+            return execution_health(
+                conn,
+                context=context,
+                tenant_id=self.tenant_id,
+                instance=self.typed_instance,
+                deadline_monotonic=deadline,
+            )
+
     def _funnel(self, conn, account, producers=None):
         # Roll back only the optional query if it exceeds its budget.
         try:
@@ -449,6 +480,7 @@ class _Server(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     data = None
     _analytics_slots = BoundedSemaphore(2)
+    _health_slots = BoundedSemaphore(2)
 
     def log_message(self, _format, *_args):
         pass
@@ -458,6 +490,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/overview":
                 return self._json(200, self.data.overview(include_funnel=False))
+            if path == "/api/execution-health":
+                if not self._health_slots.acquire(blocking=False):
+                    return self._json(503, {"error": "HEALTH_OBSERVATION_BUSY"})
+                try:
+                    return self._json(200, self.data.execution_health())
+                finally:
+                    self._health_slots.release()
             if path == "/api/signal-funnel":
                 if not self._analytics_slots.acquire(blocking=False):
                     return self._json(503, {"error": "ANALYTICS_BUSY"})
@@ -491,7 +530,12 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         "request_id": uuid4().hex,
                         "route": path
-                        if path in {"/api/overview", "/api/signal-funnel"}
+                        if path
+                        in {
+                            "/api/overview",
+                            "/api/signal-funnel",
+                            "/api/execution-health",
+                        }
                         else "trade_detail"
                         if _TRADE.fullmatch(path)
                         else "static",
