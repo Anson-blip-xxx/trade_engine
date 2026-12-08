@@ -190,6 +190,36 @@ def test_typed_failure_preserves_reason_and_adds_current_stage(opening):
     }
 
 
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "STRATEGY_OPEN_PRICE_MOVED",
+        "STRATEGY_OPEN_EXPIRED",
+        "STRATEGY_OPEN_REFERENCE_INVALID",
+        "STRATEGY_OPEN_STOP_INVALID",
+    ],
+)
+def test_known_refusal_cause_reaches_rejected_order_event(opening, cause):
+    _, gate, runner, order, calls, events = opening
+
+    def refused(*_):
+        raise ValueError(cause)
+
+    gate.validate_reference = refused
+    assert runner.dispatch(order["order_id"]) == "REJECTED"
+    assert "submit" not in calls
+    assert [event["status"] for event in events] == ["SUBMITTING", "REJECTED"]
+    assert events[-1]["evidence"] == {
+        "reason": "VENUE_READINESS_BLOCKED",
+        "submission_sent": False,
+        "pre_submit": {
+            "stage": "REFERENCE_REVALIDATION",
+            "code": "PRE_SUBMIT_FAILED",
+            "cause": cause,
+        },
+    }
+
+
 def test_nested_typed_diagnostic_preserves_validated_stage_code_pair(opening):
     _, gate, runner, order, calls, events = opening
 

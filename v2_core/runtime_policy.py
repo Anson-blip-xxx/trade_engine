@@ -25,6 +25,9 @@ SCHEMA = {
     # Fail-safe reductions are independently gated from opening permission.
     "protection.emergency_exit_enabled": (True, None, None),
     "protection.unconfirmed_grace_ms": (30000, 0, 300000),
+    "protection.native_stop_grace_ms": (30000, 1000, 300000),
+    "protection.native_stop_max_observation_gap_ms": (60000, 1000, 300000),
+    "protection.native_stop_alert_interval_ms": (300000, 60000, 3600000),
     "exit.symbol_isolation_enabled": (False, None, None),
     "exit.preflight_max_age_ms": (10000, 1000, 30000),
     "entry.reentry_enabled": (False, None, None),

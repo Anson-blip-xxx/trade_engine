@@ -9,6 +9,7 @@ from v2_core.precision import decimal_text, derived_amount, money_context
 
 LEGACY_EXIT_INDICATORS = "binance-public-exit-v1"
 EMA_EXIT_INDICATORS = "binance-public-exit-v2"
+EXIT_MARK_OBSERVATION = "binance-public-exit-mark-v1"
 
 
 def closed_hour_ema(closes, period):
@@ -70,6 +71,41 @@ class BinanceDirectionalExitMarket:
     @staticmethod
     def _exact(value):
         return decimal_text(derived_amount(value, rounding=ROUND_HALF_EVEN))
+
+    def mark_observation(self, raw_symbol):
+        """One bounded public mark read for the native-stop terminal guard."""
+        target = symbol(raw_symbol)
+        if (
+            self.environment != "SANDBOX"
+            or getattr(self.transport, "environment", self.environment)
+            != self.environment
+        ):
+            raise ValueError("explicit bounded Testnet exit market required")
+        before = milliseconds(self.clock())
+        premium = self.transport("/fapi/v1/premiumIndex", {"symbol": target})
+        finished = milliseconds(self.clock())
+        if not 0 <= finished - before <= self.max_skew:
+            raise ValueError("invalid exit mark observation clock")
+        if (
+            not isinstance(premium, dict)
+            or premium.get("symbol") != target
+            or not isinstance(premium.get("markPrice"), str)
+        ):
+            raise ValueError("invalid exit mark observation")
+        mark = amount(premium["markPrice"], positive=True)
+        observed = milliseconds(premium.get("time"))
+        # Keep the exchange's own timestamp. Freshness must hold at both ends
+        # of this request, including when a response arrives after a delay.
+        if not finished - self.max_skew <= observed <= before + self.max_skew:
+            raise ValueError("stale or future exit mark observation")
+        return {
+            "symbol": target,
+            "environment": self.environment,
+            "mark_price": self._exact(mark),
+            "exit_fee_rate": self._exact(self.fee),
+            "observed_at_ms": observed,
+            "source": EXIT_MARK_OBSERVATION,
+        }
 
     def _candles(
         self, target, *, interval, count, end, width, retain_rows=False, extra=0

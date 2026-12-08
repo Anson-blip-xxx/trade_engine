@@ -432,9 +432,9 @@ def test_enabled_job_order_and_cleanup_are_explicit(job_case):
         "CONFIGURATION",
         "PRIVATE",
         "PRODUCER",
-        "WORK",
         "DISPATCH_FACTORY",
         "DISPATCH",
+        "WORK",
         "CLIENT_CLOSE",
     ]
     assert any("statement_timeout='3s'" in sql for sql, _ in value.db.statements)
@@ -442,6 +442,96 @@ def test_enabled_job_order_and_cleanup_are_explicit(job_case):
         "idle_in_transaction_session_timeout='5s'" in sql
         for sql, _ in value.db.statements
     )
+
+
+def test_previous_source_busy_order_retries_before_next_six_second_batch(
+    job_case, monkeypatch
+):
+    """Reproduce 4s lock retries followed by a different source's 6s work."""
+    value = job_case
+    value.config = replace(value.config, dispatch_busy_budget_ms=4000)
+    signal = str(uuid4())
+    clock = SimpleNamespace(now_ms=0, prepared=False, deadline_ms=8000)
+    events = []
+
+    def work(*_args, **kwargs):
+        events.append((kwargs["source"], "WORK", clock.now_ms))
+        if kwargs["source"] == "s3":
+            clock.prepared = True
+            return {"status": "COMPLETED", "signals": {signal: "PREPARED"}}
+        assert not clock.prepared, "retry must precede the unrelated source batch"
+        clock.now_ms += 6000
+        return {"status": "COMPLETED"}
+
+    def dispatch(*_args, **kwargs):
+        assert kwargs["limit"] == 1
+        assert kwargs["config"].dispatch_busy_budget_ms == 4000
+        if not clock.prepared:
+            return {}
+        if kwargs.get("preferred_signals"):
+            assert kwargs["preferred_signals"] == (signal,)
+            clock.now_ms += 4000
+            events.append(("original-order", "BUSY", clock.now_ms))
+            return {"original-order": "DEFERRED_ACCOUNT_PROTOCOL_BUSY"}
+        assert clock.now_ms < clock.deadline_ms
+        events.append(("original-order", "ACKNOWLEDGED", clock.now_ms))
+        clock.prepared = False
+        return {"original-order": "ACKNOWLEDGED"}
+
+    monkeypatch.setattr(module, "run_entry_work", work)
+    monkeypatch.setattr(module, "dispatch_prepared", dispatch)
+    assert module.typed_runtime_job(value.stop, value.config, "s3") == "BLOCKED"
+    assert module.typed_runtime_job(value.stop, value.config, "quant") == "COMPLETED"
+    assert events == [
+        ("s3", "WORK", 0),
+        ("original-order", "BUSY", 4000),
+        ("original-order", "ACKNOWLEDGED", 4000),
+        ("quant", "WORK", 4000),
+    ]
+    assert clock.now_ms == 10000 and clock.deadline_ms == 8000
+
+
+@pytest.mark.parametrize("recovery", ["DENIED", "DEFERRED_ACCOUNT_PROTOCOL_BUSY"])
+@pytest.mark.parametrize("prepares", [False, True])
+def test_one_old_preparation_cannot_drain_backlog_or_skip_source(
+    job_case, monkeypatch, recovery, prepares
+):
+    value = job_case
+    signal = str(uuid4())
+    events = []
+
+    def dispatch(*_args, **kwargs):
+        assert kwargs["limit"] == 1
+        hints = kwargs.get("preferred_signals", ())
+        events.append(("DISPATCH", hints))
+        return {"new": "ACKNOWLEDGED"} if hints else {"old": recovery}
+
+    def work(*_args, **_kwargs):
+        events.append(("WORK", ()))
+        return {
+            "status": "COMPLETED",
+            "signals": {signal: "PREPARED"} if prepares else {},
+        }
+
+    monkeypatch.setattr(module, "run_entry_work", work)
+    monkeypatch.setattr(module, "dispatch_prepared", dispatch)
+    assert module.typed_runtime_job(value.stop, value.config, "quant") == "BLOCKED"
+    assert events == [("DISPATCH", ()), ("WORK", ())] + (
+        [("DISPATCH", (signal,))] if prepares else []
+    )
+
+
+def test_stop_during_prepared_recovery_skips_source(job_case, monkeypatch):
+    def dispatch(*_args, **_kwargs):
+        job_case.stop.set()
+        return {}
+
+    monkeypatch.setattr(module, "dispatch_prepared", dispatch)
+    monkeypatch.setattr(module, "run_entry_work", forbidden)
+    assert (
+        module.typed_runtime_job(job_case.stop, job_case.config, "quant") == "STOPPED"
+    )
+    assert job_case.db.events[-1] == "CLIENT_CLOSE"
 
 
 @pytest.mark.parametrize("ending", ["completed", "disabled", "failed"])
@@ -632,7 +722,7 @@ def test_enabled_failure_closes_market_client(job_case, monkeypatch, stage):
 
 
 @pytest.mark.parametrize("configured", [False, True])
-def test_stop_after_consume_never_constructs_dispatcher(
+def test_stop_after_consume_never_dispatches_new_preparation(
     job_case, monkeypatch, configured
 ):
     job_case.config = replace(
@@ -641,11 +731,12 @@ def test_stop_after_consume_never_constructs_dispatcher(
 
     def work(*_args, **_kwargs):
         job_case.stop.set()
-        return {"status": "COMPLETED"}
+        return {"status": "COMPLETED", "signals": {str(uuid4()): "PREPARED"}}
 
     monkeypatch.setattr(module, "run_entry_work", work)
-    monkeypatch.setattr(module, "_dispatch_runtime", forbidden)
     assert module.typed_runtime_job(job_case.stop, job_case.config, "s3") == "STOPPED"
+    assert job_case.db.events.count("DISPATCH_FACTORY") == 1
+    assert job_case.db.events.count("DISPATCH") == 1
     assert job_case.db.events[-1] == "CLIENT_CLOSE"
 
 
@@ -684,8 +775,8 @@ def test_runtime_phase_timings_are_separate_from_business_outcomes(
             "elapsed_ms": 90 if source == "quant" else 70,
             "maintenance_ms": 10,
             **({"scan_ms": 10} if source == "quant" else {}),
+            "recovery_dispatch_ms": 10,
             "entry_ms": 10,
-            "dispatch_ms": 10,
         },
     }
     assert "DISPATCH" in job_case.db.events
@@ -722,8 +813,9 @@ def test_runtime_timing_preserves_original_exception_and_partial_stage_cost(
     assert "sensitive-original-failure" not in output
     reports = [json.loads(line) for line in output.splitlines()]
     report = next(row for row in reports if row["component"] == "typed-entry-job")
-    phases = ("maintenance", "scan", "entry", "dispatch")
-    attempted = phases[: phases.index(stage) + 1]
+    phases = ("maintenance", "scan", "recovery_dispatch", "entry")
+    phase = "recovery_dispatch" if stage == "dispatch" else stage
+    attempted = phases[: phases.index(phase) + 1]
     assert report["status"] == "FAILED"
     assert report["metrics"] == {
         "elapsed_ms": 10 * (2 * len(attempted) + 1),
@@ -770,7 +862,7 @@ def test_failed_diagnostics_preserve_original_error_and_resource_cleanup(
         module.typed_runtime_job(job_case.stop, job_case.config, "s3")
     assert caught.value is original
     assert job_case.db.events[-1] == "CLIENT_CLOSE"
-    assert "DISPATCH" not in job_case.db.events
+    assert job_case.db.events.count("DISPATCH") == 1
 
 
 def test_paused_runtime_reports_only_executed_phases(job_case, monkeypatch, capsys):

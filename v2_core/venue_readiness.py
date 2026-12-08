@@ -11,7 +11,7 @@ from decimal import Decimal, localcontext
 from uuid import UUID, uuid4
 
 from v2_core.account_inventory import AccountInventory
-from v2_core.errors import SubmissionNotSent
+from v2_core.errors import SubmissionNotSent, pre_submit_cause
 from v2_core.ledger import amount, lock_order_episode
 from v2_core.session_lock import session_advisory_lock
 from v2_core.state import BusinessState, StateKey
@@ -463,9 +463,11 @@ class GuardedOpeningSubmit:
         except SubmissionNotSent as exc:
             # Preserve a typed, redacted cause across settings/readiness.
             raise SubmissionNotSent(
-                exc.reason, stage=exc.stage or stage, code=exc.code
+                exc.reason, stage=exc.stage or stage, code=exc.code, cause=exc.cause
             ) from None
-        except Exception:  # noqa: BLE001 - no call to submit has occurred
-            raise SubmissionNotSent("VENUE_READINESS_BLOCKED", stage=stage) from None
+        except Exception as exc:  # noqa: BLE001 - no call to submit has occurred
+            raise SubmissionNotSent(
+                "VENUE_READINESS_BLOCKED", stage=stage, cause=pre_submit_cause(exc)
+            ) from None
         # Never catch this exception as definitely not sent.
         return self.submit(order)

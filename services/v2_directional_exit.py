@@ -7,6 +7,7 @@ opening reverse exposure.  Writes are disabled unless explicitly enabled.
 """
 
 import json
+import logging
 from copy import deepcopy
 from dataclasses import asdict, replace
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
@@ -18,6 +19,7 @@ from v2_core.account_inventory import persist_inventory
 from v2_core.directional_exit import ExitFacts, evaluate_directional_exit
 from v2_core.evidence import canonical, digest
 from v2_core.ledger import amount
+from v2_core.native_stop_boundary import observe_native_stop_boundary
 from v2_core.opening_halt import halt_opening
 from v2_core.precision import derived_amount, money_context
 from v2_core.protection import TestnetProtection
@@ -32,6 +34,7 @@ from v2_core.symbol_reduction import symbol_reduction_proof
 
 _TERMINAL = {"FILLED", "CANCELLED", "REJECTED", "RECONCILED"}
 _ISOLATABLE_COVERAGE = {"LOCAL_ORDERS_NOT_FINAL", "MISSING_CONFIRMED_STOP"}
+_LOG = logging.getLogger(__name__)
 
 
 def _research_clock(clock):
@@ -348,8 +351,103 @@ class DirectionalExitStage:
             pending,
         )
 
-    def _observation(self, symbol, *, strategy=False):
-        raw = self.observe(symbol)
+    def _native_stop_alert(self, episode, spec, boundary, observation, policy):
+        """Durable bounded DM outbox, never a synchronous Telegram dependency."""
+        from psycopg.types.json import Jsonb
+
+        bucket = (
+            boundary["last_observed_ms"] - boundary["first_observed_ms"]
+        ) // policy.values["protection.native_stop_alert_interval_ms"]
+        try:
+            with self.connect() as conn:
+                conn.execute("SET LOCAL statement_timeout='1500ms'")
+                conn.execute("SET LOCAL lock_timeout='100ms'")
+                conn.execute(
+                    """INSERT INTO v2_operational_outbox
+                    (event_id,scope_id,dedup_key,event_type,payload)
+                    VALUES (%s,%s,%s,'PROTECTION_RECOVERY',%s)
+                    ON CONFLICT(scope_id,dedup_key) DO NOTHING""",
+                    (
+                        str(uuid4()),
+                        self.scope.environment,
+                        "native-stop:"
+                        + boundary["binding_digest"]
+                        + ":"
+                        + str(boundary["first_observed_ms"])
+                        + ":"
+                        + str(bucket),
+                        Jsonb(
+                            {
+                                "account_scope": asdict(self.scope),
+                                "account_id": self.scope.account_id,
+                                "episode_id": episode,
+                                "status": "NATIVE_STOP_STALLED",
+                                "symbol": spec.symbol,
+                                "stop_price": spec.trigger_price,
+                                "mark_price": observation["mark_price"],
+                                "first_observed_ms": boundary["first_observed_ms"],
+                                "observed_at_ms": boundary["last_observed_ms"],
+                                "fallback_enabled": bool(
+                                    self.allow_writes
+                                    and policy.values[
+                                        "protection.emergency_exit_enabled"
+                                    ]
+                                ),
+                            }
+                        ),
+                    ),
+                )
+            return "QUEUED_OR_DEDUPLICATED"
+        except Exception:  # noqa: BLE001 - notification failure cannot prevent reduction
+            _LOG.warning("native-stop alert outbox unavailable")
+            return "UNAVAILABLE"
+
+    def _native_boundary_still_crossed(self, spec, original, *, episode):
+        fresh, _ = self._observation(spec.symbol, strategy=True, mark_only=True)
+        if fresh["observed_at_ms"] < original["observed_at_ms"]:
+            return False
+        mark = amount(fresh["mark_price"], positive=True)
+        stop = amount(spec.trigger_price, positive=True)
+        crossed = mark >= stop if spec.side == "BUY" else mark <= stop
+        if not crossed:
+            # A known recross invalidates the old continuous observation, even
+            # if discovered by the final submit fence rather than the scanner.
+            # CAS prevents overwriting a newer observation from another owner.
+            key = self._key(episode)
+            previous = self.store.read(key)
+            if previous is not None and not previous.deleted:
+                payload = json.loads(previous.payload_json)
+                boundary = payload.get("native_stop_boundary")
+                if boundary is not None:
+                    if boundary["last_observed_ms"] > fresh["observed_at_ms"]:
+                        raise ValueError("NATIVE_STOP_RESET_OBSERVATION_STALE")
+                    payload["native_stop_boundary"] = None
+                    payload["native_stop_reset_observation"] = {
+                        field: fresh[field]
+                        for field in (
+                            "symbol",
+                            "environment",
+                            "observed_at_ms",
+                            "mark_price",
+                        )
+                    }
+                    payload["execution_authorized"] = False
+                    result = self.store.change(
+                        key,
+                        expected_version=previous.version,
+                        request_key=f"native-reset:{previous.version}:{fresh['observed_at_ms']}",
+                        payload=payload,
+                        reason="NATIVE_STOP_RECROSSED",
+                    )
+                    if result.code not in {"APPLIED", "ALREADY_APPLIED"}:
+                        raise ValueError("EXIT_STATE_CONFLICT")
+        return crossed
+
+    def _observation(self, symbol, *, strategy=False, mark_only=False):
+        provider = (
+            getattr(self.observe, "mark_observation", None) if mark_only else None
+        )
+        raw = provider(symbol) if callable(provider) else self.observe(symbol)
         now = self.clock()
         if (
             not isinstance(raw, dict)
@@ -434,6 +532,17 @@ class DirectionalExitStage:
             }
         saved = self.store.read(self._key(episode))
         prior = json.loads(saved.payload_json) if saved else {}
+        # Both scanner and final-submit recross observations are watermarks.
+        # A still-fresh but older quote must not restart grace before a known
+        # recovery, including when the saved boundary is already None.
+        for field in ("observation", "native_stop_reset_observation"):
+            last_observation = prior.get(field)
+            if last_observation is not None and (
+                not isinstance(last_observation, dict)
+                or type(last_observation.get("observed_at_ms")) is not int
+                or observation["observed_at_ms"] < last_observation["observed_at_ms"]
+            ):
+                raise ValueError("NATIVE_STOP_BOUNDARY_OBSERVATION_REGRESSION")
         strategy_plan = plan if isinstance(plan, TradePlan) else None
         if strategy_plan is not None and prior:
             from v2_core.strategy_lifecycle import plan_provenance
@@ -472,6 +581,40 @@ class DirectionalExitStage:
             if strategy_plan is not None
             else evaluate_directional_exit(facts, policy=policy.values)
         )
+        # A NEW native order is not evidence that a crossed stop has executed.
+        # The timer is scoped to the exact parent and persists across restarts;
+        # only successive fresh observations can mature it, never wall time alone.
+        boundary = observe_native_stop_boundary(
+            prior.get("native_stop_boundary"),
+            binding_digest=digest(
+                canonical(
+                    {
+                        "scope": asdict(self.scope),
+                        "spec": asdict(spec),
+                        "opening_order_id": opening["order_id"],
+                        "algo_id": protection["algo_id"],
+                        "client_algo_id": protection["client_algo_id"],
+                        "grace_ms": policy.values["protection.native_stop_grace_ms"],
+                        "max_gap_ms": policy.values[
+                            "protection.native_stop_max_observation_gap_ms"
+                        ],
+                    }
+                )
+            ),
+            observed_at_ms=observation["observed_at_ms"],
+            now_ms=now,
+            crossed=decision.action == "WAIT_NATIVE_STOP",
+            grace_ms=policy.values["protection.native_stop_grace_ms"],
+            max_gap_ms=policy.values["protection.native_stop_max_observation_gap_ms"],
+        )
+        overdue = boundary is not None and boundary["status"] == "OVERDUE"
+        if overdue:
+            decision = replace(
+                decision,
+                action="CLOSE",
+                reason="NATIVE_STOP_TIMEOUT",
+                quantity_fraction="1",
+            )
         quant = prior.get("quant_exit")
         quant_failure = None
         if (
@@ -550,6 +693,7 @@ class DirectionalExitStage:
             "quant_exit_error": quant_failure,
             "excursions": excursions,
             "excursions_error": excursions_error,
+            "native_stop_boundary": boundary,
         }
         if strategy_plan is not None:
             from v2_core.strategy_lifecycle import plan_provenance
@@ -595,6 +739,7 @@ class DirectionalExitStage:
                     "policy_digest": policy.digest,
                     "quant_exit": quant,
                     "quant_exit_error": quant_failure,
+                    "native_stop_boundary": boundary,
                     **(
                         {
                             "research_snapshot_digest": payload[
@@ -608,6 +753,14 @@ class DirectionalExitStage:
             )
         )
         key, state = self._save(episode, payload, "observe:" + identity)
+        if overdue:
+            self._native_stop_alert(episode, spec, boundary, observation, policy)
+            if not policy.values["protection.emergency_exit_enabled"]:
+                return {
+                    "status": "BLOCKED",
+                    "reason": "NATIVE_STOP_FALLBACK_DISABLED",
+                    "state_id": key.identity,
+                }
         if decision.action in {"WAIT", "WAIT_NATIVE_STOP"}:
             if quant_failure:
                 return {
@@ -664,6 +817,12 @@ class DirectionalExitStage:
             ):
                 return {"status": "BLOCKED", "reason": "EXIT_POLICY_CHANGED"}
             isolated = policy.values["exit.symbol_isolation_enabled"]
+            native_timeout = decision.reason == "NATIVE_STOP_TIMEOUT"
+            if (
+                native_timeout
+                and not policy.values["protection.emergency_exit_enabled"]
+            ):
+                return {"status": "BLOCKED", "reason": "NATIVE_STOP_FALLBACK_DISABLED"}
             max_age = policy.values["exit.preflight_max_age_ms"]
             trace, *_, pending = self._trace(episode)
             if pending or _ledger_digest(trace) != payload["target_ledger_digest"]:
@@ -678,7 +837,7 @@ class DirectionalExitStage:
                 excluded_position_symbols=self.audit.excluded_position_symbols,
             )
             reduction = None
-            if isolated:
+            if isolated or native_timeout:
                 reduction = symbol_reduction_proof(
                     self.scope,
                     after,
@@ -691,7 +850,11 @@ class DirectionalExitStage:
                     max_age_ms=max_age,
                     excluded_position_symbols=self.audit.excluded_position_symbols,
                 )
-                blockers = reduction["blockers"]
+                blockers = (
+                    reduction["blockers"]
+                    if isolated
+                    else sorted(set(blockers) | set(reduction["blockers"]))
+                )
             if before != after:
                 blockers = sorted(set(blockers) | {"LOCAL_FACTS_CHANGED_DURING_EXIT"})
             if blockers or self.protection.query(spec)["status"] != "NEW":
@@ -701,7 +864,13 @@ class DirectionalExitStage:
                     "blockers": blockers,
                 }
             if (
-                not self._fresh_exit(observation, inventory, max_age)
+                (
+                    native_timeout
+                    and not self._native_boundary_still_crossed(
+                        spec, observation, episode=episode
+                    )
+                )
+                or not self._fresh_exit(observation, inventory, max_age)
                 or self.audit.facts() != after
                 or _ledger_digest(self._trace(episode)[0])
                 != payload["target_ledger_digest"]
@@ -804,9 +973,10 @@ class DirectionalExitStage:
                             observation=observation,
                             policy=policy,
                             quantity=quantity,
+                            native_timeout=native_timeout,
                         )
                     }
-                    if isolated
+                    if isolated or native_timeout
                     else {}
                 ),
             )
@@ -835,7 +1005,17 @@ class DirectionalExitStage:
         )
 
     def _revalidate_reduction(
-        self, order, *, episode, spec, facts, inventory, observation, policy, quantity
+        self,
+        order,
+        *,
+        episode,
+        spec,
+        facts,
+        inventory,
+        observation,
+        policy,
+        quantity,
+        native_timeout=False,
     ):
         """Last pre-submit check; original account/token guard still owns POST.
 
@@ -846,6 +1026,12 @@ class DirectionalExitStage:
         """
         from v2_core.runtime_policy import PolicyStore
 
+        # Market I/O happens before the final parent/ledger/policy checks. A
+        # fill or trigger arriving during that I/O must invalidate this fence.
+        if native_timeout and not self._native_boundary_still_crossed(
+            spec, observation, episode=episode
+        ):
+            return False
         with self.connect() as conn:
             owner = conn.execute(
                 "SELECT episode_id::text FROM v2_orders WHERE order_id=%s",
@@ -882,7 +1068,11 @@ class DirectionalExitStage:
         selected = PolicyStore(self.connect, self.scope).read()
         return (
             (selected.version, selected.digest) == (policy.version, policy.digest)
-            and selected.values["exit.symbol_isolation_enabled"]
+            and (selected.values["exit.symbol_isolation_enabled"] or native_timeout)
+            and (
+                not native_timeout
+                or selected.values["protection.emergency_exit_enabled"]
+            )
             and self._fresh_exit(
                 observation, inventory, selected.values["exit.preflight_max_age_ms"]
             )

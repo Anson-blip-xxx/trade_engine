@@ -331,7 +331,15 @@ _BATCH_METRIC_BOUNDS = {
     "hot_discovery_scanned": 1200,
 }
 _JOB_METRIC_BOUNDS = dict.fromkeys(
-    ("elapsed_ms", "maintenance_ms", "scan_ms", "entry_ms", "dispatch_ms"), 3600000
+    (
+        "elapsed_ms",
+        "maintenance_ms",
+        "scan_ms",
+        "recovery_dispatch_ms",
+        "entry_ms",
+        "dispatch_ms",
+    ),
+    3600000,
 )
 _JOB_METRIC_BOUNDS.update(certified_hits=1000, certified_fallbacks=1000)
 _PRODUCER_METRIC_BOUNDS = {
@@ -1063,6 +1071,32 @@ def _run_connected_typed_runtime_job(stop, config, source, metrics, connect):
             reader=reader,
             private=private,
         )
+        # A previous source may have exhausted its short account-lock retry
+        # budget with an unchanged PREPARED order. Retry one before spending
+        # this source's batch budget, while its original quote may still live.
+        # One fair recovery selection cannot drain an expired backlog ahead of
+        # the source, and every attempt retains the ordinary TTL/risk/CAS gate.
+        with _timed_stage(metrics, "recovery_dispatch_ms"):
+            runtime = _dispatch_runtime(
+                connect,
+                binding=binding,
+                guard=guard,
+                private=private,
+                public=public,
+                reader=reader,
+                stop=stop,
+            )
+            dispatched = dispatch_prepared(
+                connect,
+                runtime=runtime,
+                config=config,
+                guard=guard,
+                stop=stop,
+                limit=1,
+            )
+        _dispatch_diagnostic(dispatched)
+        if stop.is_set():
+            return "STOPPED"
         with _timed_stage(metrics, "entry_ms"):
             result = run_entry_work(
                 connect,
@@ -1100,30 +1134,27 @@ def _run_connected_typed_runtime_job(stop, config, source, metrics, connect):
         _batch_diagnostic(result, source)
         if stop.is_set():
             return "STOPPED"
-        with _timed_stage(metrics, "dispatch_ms"):
-            runtime = _dispatch_runtime(
-                connect,
-                binding=binding,
-                guard=guard,
-                private=private,
-                public=public,
-                reader=reader,
-                stop=stop,
-            )
-            dispatched = dispatch_prepared(
-                connect,
-                runtime=runtime,
-                config=config,
-                guard=guard,
-                stop=stop,
-                limit=1,
-                preferred_signals=tuple(
-                    identity
-                    for identity, outcome in result.get("signals", {}).items()
-                    if outcome == "PREPARED"
-                ),
-            )
-        _dispatch_diagnostic(dispatched)
+        preferred = tuple(
+            identity
+            for identity, outcome in result.get("signals", {}).items()
+            if outcome == "PREPARED"
+        )
+        # Recovery already had its bounded turn. Only a newly prepared signal
+        # needs a second pass; never spend another retry budget after a batch
+        # that produced no order.
+        if preferred:
+            with _timed_stage(metrics, "dispatch_ms"):
+                prepared = dispatch_prepared(
+                    connect,
+                    runtime=runtime,
+                    config=config,
+                    guard=guard,
+                    stop=stop,
+                    limit=1,
+                    preferred_signals=preferred,
+                )
+            _dispatch_diagnostic(prepared)
+            dispatched.update(prepared)
         if any(
             outcome not in {"ACKNOWLEDGED", "FILLED", "PARTIALLY_FILLED"}
             for outcome in dispatched.values()

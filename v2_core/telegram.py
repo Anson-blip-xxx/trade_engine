@@ -691,6 +691,51 @@ class TelegramOperationalSink:
                     f"时间：{_time(payload['observed_at_ms'])}",
                 ]
             )
+        elif (
+            kind == "PROTECTION_RECOVERY"
+            and payload.get("status") == "NATIVE_STOP_STALLED"
+        ):
+            from v2_core.precision import amount, decimal_text
+
+            # Explicit field allowlist: never forward arbitrary exchange responses.
+            if (
+                not is_supported_symbol(payload.get("symbol"))
+                or not isinstance(payload.get("account_id"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", payload["account_id"])
+                or type(payload.get("fallback_enabled")) is not bool
+                or type(payload.get("first_observed_ms")) is not int
+                or type(payload.get("observed_at_ms")) is not int
+                or not 0 <= payload["first_observed_ms"] <= payload["observed_at_ms"]
+            ):
+                raise TelegramDeliveryError("INVALID_PROTECTION_NOTIFICATION")
+            try:
+                mark_text = decimal_text(
+                    amount(payload.get("mark_price"), positive=True)
+                )
+                stop_text = decimal_text(
+                    amount(payload.get("stop_price"), positive=True)
+                )
+            except ValueError:
+                raise TelegramDeliveryError("INVALID_PROTECTION_NOTIFICATION") from None
+            text = "\n".join(
+                [
+                    f"🚨 原生止损持续未触发 [V2 {scope}]",
+                    f"账户：{payload['account_id']}",
+                    f"合约：{payload['symbol']}",
+                    f"标记价格：{mark_text}",
+                    f"止损触发价：{stop_text}",
+                    "连续越界观测："
+                    + str(
+                        (payload["observed_at_ms"] - payload["first_observed_ms"])
+                        // 1000
+                    )
+                    + " 秒；保护单仍为 NEW。",
+                    "正在重新核验持仓及保护单，通过后尝试只减仓兜底；本通知不代表已平仓。"
+                    if payload["fallback_enabled"]
+                    else "自动减仓未启用，需要处理；本通知不代表已平仓。",
+                    f"时间：{_time(payload['observed_at_ms'])}",
+                ]
+            )
         elif kind not in {
             "ACCOUNT_INVENTORY",
             "MARKET_FAILURE",
