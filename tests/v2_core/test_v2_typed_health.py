@@ -351,9 +351,12 @@ def test_typed_business_health_keeps_real_ledger_checks_not_legacy_queue(monkeyp
 def monitor_case(monkeypatch):
     value = sample()
     value.pins = []
-    value.fail_delivery = value.fail_pin = False
+    value.alerts, value.alert_factories = [], []
+    value.fail_delivery = value.fail_pin = value.fail_alert = False
     value.business_modes = []
     value.assessment = None
+    value.sink = object()
+    value.sink_configuration = None
 
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", "/not-read-in-test")
     monkeypatch.setattr(
@@ -363,7 +366,12 @@ def monitor_case(monkeypatch):
     )
     monkeypatch.setattr(ports_module, "scope_for", lambda *_: value.scope)
     monkeypatch.setattr(ports_module, "database", lambda: lambda: None)
-    monkeypatch.setattr(managed, "TelegramOperationalSink", lambda **_: object())
+
+    def sink(**kwargs):
+        value.sink_configuration = kwargs
+        return value.sink
+
+    monkeypatch.setattr(managed, "TelegramOperationalSink", sink)
     monkeypatch.setattr(
         managed, "WatchdogTelegramNotifier", lambda *_args, **_kwargs: object()
     )
@@ -391,6 +399,15 @@ def monitor_case(monkeypatch):
             if value.fail_pin:
                 raise ValueError("secret pin payload")
 
+    class Alerts:
+        def __init__(self, connect, *, scope, sink):
+            value.alert_factories.append((connect, scope, sink))
+
+        def run_scheduled_batch(self, *, limit):
+            value.alerts.append(limit)
+            if value.fail_alert:
+                raise ValueError("secret alert payload")
+
     class Watchdog:
         def __init__(self, observe, **kwargs):
             self.observe, self.maintain = observe, kwargs["maintenance"]
@@ -403,6 +420,7 @@ def monitor_case(monkeypatch):
     monkeypatch.setattr(managed, "TradingHealth", business)
     monkeypatch.setattr(managed, "DependencyAssessment", assessment)
     monkeypatch.setattr(managed, "TradeLifecycleNotifications", Pins)
+    monkeypatch.setattr(managed, "NativeStopAlertProjector", Alerts)
     monkeypatch.setattr(managed, "HealthWatchdog", Watchdog)
     return value
 
@@ -426,6 +444,10 @@ def test_factory_selects_typed_heartbeat_and_preserves_actual_alerts(monitor_cas
     assert result["execution_health"] == "UNKNOWN"
     assert result["execution_authorized"] is False
     assert value.pins == [("deliver", 1), ("pin", 1)]
+    assert value.alerts == [1]
+    assert len(value.alert_factories) == 1
+    assert value.alert_factories[0][1:] == (value.scope, value.sink)
+    assert value.sink_configuration["alerts_chat_id"] == "qa-dm"
     value.report["entry"]["status"] = "DEGRADED"
     assert monitor.step(value.route)["active"] == [
         "ORDER_PROGRESS_STALLED",
@@ -436,13 +458,25 @@ def test_factory_selects_typed_heartbeat_and_preserves_actual_alerts(monitor_cas
     assert monitor.route["epoch"] == 8
 
 
-@pytest.mark.parametrize("failure", ["delivery", "pin", "both"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"delivery"},
+        {"pin"},
+        {"alert"},
+        {"delivery", "pin"},
+        {"alert", "delivery"},
+        {"alert", "pin"},
+        {"alert", "delivery", "pin"},
+    ],
+)
 def test_typed_notifications_attempt_delivery_and_pin_independently(
     monitor_case, capsys, failure
 ):
     value = monitor_case
-    value.fail_delivery = failure in {"delivery", "both"}
-    value.fail_pin = failure in {"pin", "both"}
+    value.fail_delivery = "delivery" in failure
+    value.fail_pin = "pin" in failure
+    value.fail_alert = "alert" in failure
     monitor = managed.build_managed_health(
         value.binding.tenant_id,
         {"V2_CONTROLLER_WORKER_MODE": "TYPED_STRATEGY", "V2_TG_ALERT_CHAT_ID": "qa-dm"},
@@ -451,7 +485,12 @@ def test_typed_notifications_attempt_delivery_and_pin_independently(
     )
     assert monitor.step(value.route)["status"] == "MONITORED"
     assert value.pins == [("deliver", 1), ("pin", 1)]
-    assert "secret" not in capsys.readouterr().out
+    assert value.alerts == [1]
+    output = capsys.readouterr().out
+    assert "secret" not in output
+    assert ("NATIVE_STOP_NOTIFICATION_DELIVERY_UNAVAILABLE" in output) == (
+        "alert" in failure
+    )
 
 
 def test_legacy_factory_keeps_old_heartbeat_and_pin_only(monitor_case):
@@ -464,6 +503,26 @@ def test_legacy_factory_keeps_old_heartbeat_and_pin_only(monitor_case):
     assert value.business_modes == ["LEGACY"]
     assert "execution_health" not in result
     assert value.pins == [("pin", 1)]
+    assert not value.alerts and not value.alert_factories
+
+
+def test_native_stop_projection_retains_account_scope_and_protection_identity():
+    from v2_core.protection_supervisor import (
+        NativeStopAlertProjector,
+        ProtectionAlertProjector,
+    )
+
+    value = sample()
+    connect = lambda: None
+    sink = lambda *_: True
+    original = ProtectionAlertProjector(connect, scope=value.scope, sink=sink)
+    native = NativeStopAlertProjector(connect, scope=value.scope, sink=sink)
+    condition, parameters = original._scope_filter()
+    assert native.consumer == original.consumer
+    assert native._scope_filter() == (
+        condition + " AND e.payload->>'status'='NATIVE_STOP_STALLED'",
+        parameters,
+    )
 
 
 def test_typed_without_runtime_observation_cannot_report_recovered(monitor_case):

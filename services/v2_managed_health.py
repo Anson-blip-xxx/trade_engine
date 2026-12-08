@@ -23,6 +23,7 @@ from services.v2_testnet_watchdog import (
 from services.v2_trading_health import TradingHealth
 from v2_core.account_registry import uid
 from v2_core.account_risk import AccountScope
+from v2_core.protection_supervisor import NativeStopAlertProjector
 from v2_core.telegram import TelegramOperationalSink
 from v2_core.trade_notifications import TradeLifecycleNotifications
 
@@ -276,6 +277,9 @@ def build_managed_health(tenant, values, stop, *, runtime_snapshot=None):
         pins = TradeLifecycleNotifications(
             connect, sink, scope=scope, pin_messages=True
         )
+        protection_alerts = (
+            NativeStopAlertProjector(connect, scope=scope, sink=sink) if typed else None
+        )
 
         def observe():
             result = assessment() | lifecycle()
@@ -287,6 +291,13 @@ def build_managed_health(tenant, values, stop, *, runtime_snapshot=None):
 
         def maintain():
             if typed:
+                try:
+                    protection_alerts.run_scheduled_batch(limit=1)
+                except Exception:  # noqa: BLE001 - alerts cannot stop trade notifications or management
+                    print(
+                        '{"component":"managed-health","error_code":"NATIVE_STOP_NOTIFICATION_DELIVERY_UNAVAILABLE"}',
+                        flush=True,
+                    )
                 try:
                     pins.run_once(limit=1)
                 except Exception:  # noqa: BLE001 - notification projection cannot stop other maintenance

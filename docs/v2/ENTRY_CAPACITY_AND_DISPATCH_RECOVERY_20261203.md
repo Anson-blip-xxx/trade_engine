@@ -1590,3 +1590,45 @@ reentry/ingress 的实际调用链不读当前 RuntimePolicy，不为此重启�
 退出核心 3 文件 57 项全部通过，89.21 秒，工件
 `/tmp/v2-data-qa.ExjSDQ/pytest.log`；另有 333 项派发/诊断/行情纯测试通过。
 ruff 与 diff 检查通过。上述数字有交集，不相加宣称独立测试总数。
+
+### 首次发布与真实退出验收
+
+`d05106a` 已推送 `feature/v2-architecture`。12/08 09:08–09:10 UTC+8
+发布 controller，不更新行情、看板或数据库服务。account-admin 仅更新 schema
+兼容副本：181 个部署文件逐一对比，仅 `runtime_policy.py` 改变。原策略配置
+摘要保持不变，策略 generation 43→44（DRAINING）→45（ACTIVE），账户路由
+epoch 56→57，同账户/凭据版本，blockers 为空。旧 worker 已证明正常停止，
+不是强杀；启动先完成持仓核对，再恢复开仓。
+
+HOME 的原生保护单保持 NEW，但 3 个新鲜采样持续越界 55 秒，09:09:48
+进入 `NATIVE_STOP_TIMEOUT`。唯一的 `exit:full:native-stop-timeout` CLOSE
+订单数量为 19668，09:10:06.772 成交；09:11:01.181 完成 revision 19
+结算，整笔已归属钱包变动 -1.39432219 USDT（包含先前部分平仓及已记成本，
+不是本次尾仓单独收益）。09:13 独立 GET 核对 HOME 仓位和残留保护单均已
+消失；其余 4 个原持仓、4 个保护单仍在，普通挂单 0，前后台账事实一致，
+coverage blockers 为空。没有手工造单、伪造成交或清空台账。
+
+发布验收同时发现一个实际装配缺口：原生止损告警已落 outbox，但 typed
+模式未构造保护告警发送器，收据和尝试均为 0；此前测试直接调用 projector，
+没有覆盖运行时装配。因此退出已验收不等于告警已验收。不能直接接入所有旧
+PROTECTION_RECOVERY：当前账户还有 362 条自 10/21 起的旧状态消息，按时间
+顺序重放会先发送过期告警。补丁限定接入 NATIVE_STOP_STALLED，同账户及
+环境、原 consumer 去重身份、每轮 1 条，交给独立健康监测的通知维护；旧
+状态消息不发送、不伪造 receipt。通知异常独立捕获，不进入持仓管理和下单
+worker。补丁测试及真实发送回执另附。
+
+09:14 看板 `/api/overview` 与 `/api/execution-health` 分别 HTTP 200，
+约 86/114 毫秒，路由 ACTIVE、策略 ACTIVE。健康状态 WAITING 表示当时
+管理轮次正在执行以及候选等待，不把这些端点作为新开仓成交证明。新日志
+已出现批前 `recovery_dispatch_ms`，但发布后短窗尚无新 OPEN 成交，不能
+宣称实际开仓端到端验收。部分 quant 仍记录 CANDLE_ARCHIVE_STALE；本次
+没有放宽数据新鲜度或将其描述为全市场消费延迟彻底消失。
+
+通知补丁完整装配回归：6 文件 147 项通过，49.56 秒，工件
+`/tmp/v2-data-qa.1nP29R/pytest.log`，隔离 PG 已停止回收。新增用例使用真实
+managed-health factory、HealthWatchdog、NativeStopAlertProjector 和 Telegram
+sink，仅替换 HTTPS 与外部依赖评估；验证旧事件/其他账户/LIVE/其他事件
+类型被排除，单轮限 1 条，HTTP 500 留重试且不饿死下一条，重建 monitor
+后重试与 receipt 去重，目的地为 DM、传输 timeout 为 10 秒。纯装配覆盖
+告警/成交通知/置顶各自失败的组合，均不让异常中断其他维护。此回归与前述
+退出回归存在交集，不累加宣称独立测试总数。

@@ -136,6 +136,18 @@ class ProtectionAlertProjector(OperationalProjector):
         )
 
 
+class NativeStopAlertProjector(ProtectionAlertProjector):
+    """Typed health delivers native-stop notices, not historical legacy alerts.
+
+    Retain the protection consumer identity and its durable receipts/retries.
+    Other protection events stay untouched for their existing consumers.
+    """
+
+    def _scope_filter(self):
+        condition, params = super()._scope_filter()
+        return condition + " AND e.payload->>'status'='NATIVE_STOP_STALLED'", params
+
+
 class ProtectionSupervisor:
     def __init__(self, connect, request, *, scope):
         def read(method, path, params):
@@ -181,7 +193,10 @@ class ProtectionSupervisor:
                     Decimal(0),
                 )
             if result["parent_status"] in {
-                "CANCELED", "EXPIRED", "REJECTED", "NOT_SENT"
+                "CANCELED",
+                "EXPIRED",
+                "REJECTED",
+                "NOT_SENT",
             }:
                 result["status"] = (
                     "UNPROTECTED" if remaining else "TERMINAL_FLAT_LEDGER"
