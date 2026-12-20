@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trade-engine-v3"
+version = "3.0.0"
+description = "Lightweight quantitative Binance Futures V3 trading engine (Multi-Horizon Funding Carry + Majors TSMOM)"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9",
+    "cryptography>=42.0",
+    "fastapi>=0.110",
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "psycopg[binary]>=3.1",
+    "pyarrow>=15.0",
+    "pydantic>=2.6",
+    "uvicorn>=0.29",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
