@@ -1,7 +1,7 @@
 # Trade Engine V3 — 纸面验收与实盘晋级计划 (Paper-to-Live Promotion Plan)
 
 > 目标资金：**2,000 USDT**（币安 USDT-M 永续合约，全自动无人值守）
-> 实时准入看板：https://43-133-4-231.sslip.io:9527/ （已内置自动化 7 项准入检查）
+> 实时准入看板：https://43-165-134-43.sslip.io:9527/ （已内置自动化 7 项准入检查）
 
 ---
 

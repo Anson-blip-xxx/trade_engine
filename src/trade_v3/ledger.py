@@ -76,14 +76,15 @@ CREATE TABLE IF NOT EXISTS rebalance_runs (
 CREATE INDEX IF NOT EXISTS idx_reb_ts ON rebalance_runs(ts_ms);
 
 CREATE TABLE IF NOT EXISTS income_events (
-    tran_id TEXT PRIMARY KEY,
+    tran_id TEXT NOT NULL,
     ts_ms INTEGER NOT NULL,
     symbol TEXT NOT NULL,
     income_type TEXT NOT NULL,
     income REAL NOT NULL,
     asset TEXT NOT NULL,
     trade_id TEXT,
-    info TEXT
+    info TEXT,
+    PRIMARY KEY (tran_id, income_type, asset)
 );
 CREATE INDEX IF NOT EXISTS idx_inc_ts ON income_events(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_inc_sym_type ON income_events(symbol, income_type, ts_ms);
@@ -97,7 +98,47 @@ class Ledger:
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA_SQL)
+        self._migrate_income_table()
         self._conn.commit()
+
+    def _migrate_income_table(self) -> None:
+        """Upgrade legacy income_events(tran_id PRIMARY KEY) to composite PK
+        so Binance REALIZED_PNL and COMMISSION sharing the same tranId do not collide.
+        """
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='income_events'"
+        ).fetchone()
+        if not row or "PRIMARY KEY (tran_id, income_type, asset)" in (row["sql"] or ""):
+            return
+        with self._conn:
+            self._conn.execute(
+                """
+                CREATE TABLE income_events_new (
+                    tran_id TEXT NOT NULL,
+                    ts_ms INTEGER NOT NULL,
+                    symbol TEXT NOT NULL,
+                    income_type TEXT NOT NULL,
+                    income REAL NOT NULL,
+                    asset TEXT NOT NULL,
+                    trade_id TEXT,
+                    info TEXT,
+                    PRIMARY KEY (tran_id, income_type, asset)
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO income_events_new
+                SELECT tran_id, ts_ms, symbol, income_type, income, asset, trade_id, info
+                FROM income_events
+                """
+            )
+            self._conn.execute("DROP TABLE income_events")
+            self._conn.execute("ALTER TABLE income_events_new RENAME TO income_events")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_inc_ts ON income_events(ts_ms)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_inc_sym_type ON income_events(symbol, income_type, ts_ms)"
+            )
 
     def close(self) -> None:
         self._conn.close()
@@ -398,6 +439,7 @@ class Ledger:
                     str(e.get("info", "")),
                 )
             )
+        before = self._conn.total_changes
         self._conn.executemany(
             """
             INSERT OR IGNORE INTO income_events(
@@ -407,7 +449,7 @@ class Ledger:
             rows,
         )
         self._conn.commit()
-        return len(rows)
+        return self._conn.total_changes - before
 
     def pnl_summary(self) -> dict[str, Any]:
         rows = self._conn.execute(

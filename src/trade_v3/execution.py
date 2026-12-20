@@ -67,6 +67,11 @@ class PortfolioExecutor:
         wallet = float(acct.get("totalWalletBalance", 0.0))
         margin = float(acct.get("totalMarginBalance", wallet))
         upnl = float(acct.get("totalUnrealizedProfit", 0.0))
+        acct_lev = {
+            p.get("symbol"): int(float(p.get("leverage", 0) or 0))
+            for p in acct.get("positions", [])
+            if p.get("symbol") and p.get("leverage")
+        }
         pos_map: dict[str, dict[str, Any]] = {}
         for p in raw_positions:
             amt = float(p.get("positionAmt", 0.0))
@@ -80,7 +85,7 @@ class PortfolioExecutor:
                 "mark_price": float(p.get("markPrice", 0.0)),
                 "unrealized_pnl": float(p.get("unRealizedProfit", 0.0)),
                 "notional": abs(amt) * float(p.get("markPrice", 0.0)),
-                "leverage": int(float(p.get("leverage", 1))),
+                "leverage": int(float(p.get("leverage") or acct_lev.get(sym) or self.cfg.risk.exchange_leverage)),
             }
         snap = AccountSnapshot(
             wallet_balance=wallet,
@@ -176,33 +181,44 @@ class PortfolioExecutor:
         self.last_native_stops_count = len(covered_syms)
 
     async def sync_income_history(self, *, force: bool = False) -> int:
-        """Incrementally pull REALIZED_PNL, COMMISSION, and FUNDING_FEE from Binance /fapi/v1/income."""
+        """Incrementally pull REALIZED_PNL, COMMISSION, and FUNDING_FEE from Binance /fapi/v1/income.
+
+        Uses a 15-minute overlap lookback so delayed same-millisecond settlement rows
+        (e.g. 00:00/08:00/16:00 funding across 15 symbols, or paired REALIZED_PNL + COMMISSION)
+        are never permanently skipped. Deduplication is handled by composite PK in SQLite.
+        """
         if not hasattr(self.client, "get_income"):
             return 0
         now_ms = int(time.time() * 1000)
-        if not force and (now_ms - self._last_income_sync_ms) < 300_000:
+        needs_backfill = not bool(self.ledger.get_kv("income_backfill_v2_done", False))
+        if not force and not needs_backfill and (now_ms - self._last_income_sync_ms) < 300_000:
             return 0
+
+        first_eq = self.ledger.first_equity_ts_ms()
+        earliest = (first_eq - 5_000) if first_eq is not None else (now_ms - 86_400_000)
         last_ts = self.ledger.last_income_ts_ms()
-        if last_ts is not None:
-            cur = last_ts + 1
+        if needs_backfill or last_ts is None:
+            cur = earliest
         else:
-            first_eq = self.ledger.first_equity_ts_ms()
-            cur = (first_eq - 5_000) if first_eq is not None else (now_ms - 86_400_000)
+            # 15-minute overlap window prevents missing delayed same-timestamp rows
+            cur = max(earliest, last_ts - 900_000)
 
         total_saved = 0
         try:
-            for _ in range(10):
+            for _ in range(20):
                 batch = await self.client.get_income(start_time=cur, limit=1000)
                 if not batch:
                     break
                 total_saved += self.ledger.upsert_income_events(batch)
                 max_t = max(int(e.get("time", 0)) for e in batch)
-                if len(batch) < 1000 or max_t <= cur:
+                if len(batch) < 1000:
                     break
-                cur = max_t + 1
+                cur = max_t if max_t > cur else (max_t + 1)
             self._last_income_sync_ms = now_ms
+            if needs_backfill:
+                self.ledger.set_kv("income_backfill_v2_done", True)
             if total_saved > 0:
-                log.info("Synced %d income events (PnL / Funding / Fees)", total_saved)
+                log.info("Synced %d new income events (PnL / Funding / Fees)", total_saved)
         except Exception as exc:
             log.warning("sync_income_history error: %s", exc)
         return total_saved

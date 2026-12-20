@@ -117,7 +117,7 @@ class EngineConfig(BaseModel):
 
     # Paths
     state_dir: Path = Path("/var/lib/trade-engine-v3")
-    data_cache_dir: Path = Path("/home/ubuntu/agy/trade_engine_v3/data_cache")
+    data_cache_dir: Path = Path(__file__).resolve().parents[2] / "data_cache"
 
     # Universe & Strategy & Risk
     universe: tuple[str, ...] = DEFAULT_UNIVERSE
@@ -176,7 +176,7 @@ class EngineConfig(BaseModel):
             data_cache_dir=Path(
                 os.environ.get(
                     "V3_DATA_CACHE_DIR",
-                    "/home/ubuntu/agy/trade_engine_v3/data_cache",
+                    str(Path(__file__).resolve().parents[2] / "data_cache"),
                 )
             ),
             dashboard_host=os.environ.get("V3_DASHBOARD_HOST", "127.0.0.1"),

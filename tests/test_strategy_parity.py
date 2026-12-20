@@ -7,8 +7,11 @@ import sys
 
 import numpy as np
 import pandas as pd
+import pytest
 
 RESEARCH_DIR = Path(__file__).resolve().parents[1] / "research"
+if not RESEARCH_DIR.is_dir():
+    pytest.skip("research/ backtest directory not present in this deployment", allow_module_level=True)
 sys.path.insert(0, str(RESEARCH_DIR))
 
 from final_validation import build_v3_strategy_weights

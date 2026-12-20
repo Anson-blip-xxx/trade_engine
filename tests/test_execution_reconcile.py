@@ -160,3 +160,97 @@ def test_rebalance_cleans_legacy_positions_and_places_stops(tmp_path: Path):
         ledger.close()
 
     asyncio.run(_run())
+
+
+def test_income_sync_overlap_and_composite_pk_migration(tmp_path: Path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    # Create a legacy schema with single-column tran_id PRIMARY KEY
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE income_events (
+            tran_id TEXT PRIMARY KEY,
+            ts_ms INTEGER NOT NULL,
+            symbol TEXT NOT NULL,
+            income_type TEXT NOT NULL,
+            income REAL NOT NULL,
+            asset TEXT NOT NULL,
+            trade_id TEXT,
+            info TEXT
+        );
+        INSERT INTO income_events VALUES
+            ('90161112598177', 1797303615000, 'TRXUSDT', 'REALIZED_PNL', -2.2, 'USDT', '112598177', '112598177');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Opening Ledger must transparently migrate to composite PK without losing rows
+    ledger = Ledger(db_path)
+    ledger.record_equity(
+        wallet_balance=5000.0,
+        margin_balance=5000.0,
+        unrealized_pnl=0.0,
+        peak_equity=5000.0,
+        drawdown_pct=0.0,
+        gross_exposure=2.0,
+        net_exposure=0.0,
+        open_positions=10,
+        risk_scale=1.0,
+        ts_ms=1797300000000,
+    )
+
+    # Same tranId for COMMISSION + REALIZED_PNL must BOTH persist
+    inserted = ledger.upsert_income_events(
+        [
+            {"tranId": "90161112598177", "time": 1797303615000, "symbol": "TRXUSDT", "incomeType": "REALIZED_PNL", "income": "-2.2", "asset": "USDT"},
+            {"tranId": "90161112598177", "time": 1797303615000, "symbol": "TRXUSDT", "incomeType": "COMMISSION", "income": "-0.08", "asset": "USDT"},
+        ]
+    )
+    assert inserted == 1  # Only the new COMMISSION row was inserted
+    summary = ledger.pnl_summary()
+    assert abs(summary["realized_pnl"] - (-2.2)) < 1e-6
+    assert abs(summary["commission"] - (-0.08)) < 1e-6
+
+    # Now test delayed same-timestamp funding settlement caught via overlap window
+    class IncomeMockClient(MockBinanceClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.call_count = 0
+            self.events = [
+                {"tranId": "f1", "time": 1797724800000, "symbol": "BTCUSDT", "incomeType": "FUNDING_FEE", "income": "0.10", "asset": "USDT"},
+            ]
+
+        async def get_income(self, *, start_time=None, end_time=None, income_type=None, limit=1000):
+            self.call_count += 1
+            return [e for e in self.events if start_time is None or int(e["time"]) >= start_time]
+
+    async def _run():
+        client = IncomeMockClient()
+        cfg = EngineConfig(environment="SANDBOX", state_dir=tmp_path)
+        executor = PortfolioExecutor(
+            config=cfg,
+            client=client,  # type: ignore[arg-type]
+            market_data=StubMarketData(),  # type: ignore[arg-type]
+            ledger=ledger,
+            notifier=TelegramNotifier(None, enabled=False),
+        )
+        # First sync sees only 1 funding print at 08:00:00.000
+        saved1 = await executor.sync_income_history(force=True)
+        assert saved1 == 1
+        assert ledger.get_kv("income_backfill_v2_done") is True
+
+        # Second funding print arrives 3 seconds later with the EXACT SAME 08:00:00.000 timestamp
+        client.events.append(
+            {"tranId": "f2", "time": 1797724800000, "symbol": "ETHUSDT", "incomeType": "FUNDING_FEE", "income": "0.25", "asset": "USDT"}
+        )
+        saved2 = await executor.sync_income_history(force=True)
+        assert saved2 == 1
+        s2 = ledger.pnl_summary()
+        assert abs(s2["funding_fee"] - 0.35) < 1e-6
+        assert s2["funding_count"] == 2
+
+    asyncio.run(_run())
+    ledger.close()

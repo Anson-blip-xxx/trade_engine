@@ -36,7 +36,7 @@ Shared 1:1 between [strategy.py](src/trade_v3/strategy.py) and [final_validation
 - **Logs**: `journalctl -u trade-v3.service -f`
 - **Dashboard**: `http://127.0.0.1:18090` (equity curve, live exchange positions, sleeve weights, orders, Pause / Resume / Rebalance / Flatten controls)
 - **Ledger DB**: `/var/lib/trade-engine-v3/ledger_sandbox.db` (SQLite WAL)
-- **Tests**: `cd /home/ubuntu/agy/trade_engine_v3 && .venv/bin/pytest -v`
+- **Tests**: `cd /home/ubuntu/trade_engine_v3 && .venv/bin/pytest -v`
 
 ## Switching from SANDBOX (Testnet) to LIVE (2,000 USDT)
 
