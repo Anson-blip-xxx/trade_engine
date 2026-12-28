@@ -37,8 +37,12 @@ def evaluate_readiness(
 
     # Targets for Stage 0 (SANDBOX Paper) -> Stage 1 (Canary Live)
     target_days = 14.0
-    target_carry_cycles = 7
-    target_tsmom_cycles = 7
+    carry_h = int(stats.get("carry_rebal_hours", 48) or 48)
+    tsmom_h = int(stats.get("tsmom_rebal_hours", 48) or 48)
+    target_carry_cycles = max(1, int(round(target_days * 24.0 / carry_h)))
+    target_tsmom_cycles = max(1, int(round(target_days * 24.0 / tsmom_h)))
+    carry_since_ms = int(stats.get("carry_gate_since_ms", 0) or 0)
+    tsmom_since_ms = int(stats.get("tsmom_gate_since_ms", 0) or 0)
     min_fill_rate = 0.98
     max_allowed_dd = 25.0  # Paper max DD guard (well below 2.5y backtest worst -27%)
 
@@ -76,29 +80,29 @@ def evaluate_readiness(
         )
     )
 
-    # 2. Full 48h Carry rebalances completed
+    # 2. Full Carry rebalances completed (under active cadence)
     checks.append(
         GateCheck(
             key="carry_cycles",
-            title="Carry 48h 完整调仓次数",
+            title=f"Carry {carry_h}h 完整调仓次数",
             target=f"≥ {target_carry_cycles} 次",
-            current=f"{carry_cycles} 次",
+            current=f"{carry_cycles} 次" + (" (新周期起计)" if carry_since_ms > 0 else ""),
             progress_pct=min(100.0, carry_cycles / target_carry_cycles * 100.0),
             status="PASS" if carry_cycles >= target_carry_cycles else "IN_PROGRESS",
             note="验证排名滞后缓冲（进5出12）换仓与低换手逻辑",
         )
     )
 
-    # 3. TSMOM 48h updates completed
+    # 3. TSMOM updates completed (under active cadence)
     checks.append(
         GateCheck(
             key="tsmom_cycles",
-            title="TSMOM 48h 趋势更新次数",
+            title=f"TSMOM {tsmom_h}h 趋势更新次数",
             target=f"≥ {target_tsmom_cycles} 次",
-            current=f"{tsmom_cycles} 次",
+            current=f"{tsmom_cycles} 次" + (" (新周期起计)" if tsmom_since_ms > 0 else ""),
             progress_pct=min(100.0, tsmom_cycles / target_tsmom_cycles * 100.0),
             status="PASS" if tsmom_cycles >= target_tsmom_cycles else "IN_PROGRESS",
-            note="验证主流币趋势仓位与 Carry 对冲协同",
+            note="仅统计当前周期生效后的更新，避免旧周期历史次数误触发 PASS",
         )
     )
 

@@ -331,6 +331,65 @@ class Ledger:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def sync_cadence_gates(
+        self,
+        *,
+        carry_rebal_hours: int,
+        tsmom_rebal_hours: int,
+        now_ms: int | None = None,
+    ) -> dict[str, int]:
+        """Track active rebalance cadences and reset a sleeve's gate counter when its cadence changes.
+
+        Prevents stale historical updates from an older cadence (e.g. 12h TSMOM) from falsely
+        satisfying the readiness gate after switching to a new cadence (e.g. 48h TSMOM).
+        """
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        result: dict[str, int] = {}
+        for sleeve, col, target_h in (
+            ("carry", "carry_updated", int(carry_rebal_hours)),
+            ("tsmom", "tsmom_updated", int(tsmom_rebal_hours)),
+        ):
+            h_key = f"{sleeve}_rebal_hours_active"
+            since_key = f"{sleeve}_gate_since_ms"
+            prev_h = self.get_kv(h_key, None)
+            prev_since = self.get_kv(since_key, None)
+
+            if prev_h is not None:
+                if int(prev_h) != target_h:
+                    last_row = self._conn.execute(
+                        f"SELECT MAX(ts_ms) FROM rebalance_runs WHERE {col} = 1"
+                    ).fetchone()
+                    last_ts = int(last_row[0]) if last_row and last_row[0] is not None else 0
+                    since_ms = max(now, last_ts + 1)
+                    self.set_kv(h_key, target_h)
+                    self.set_kv(since_key, since_ms)
+                else:
+                    since_ms = int(prev_since or 0)
+            else:
+                # First initialization on a fresh or pre-existing DB: infer observed historical cadence
+                rows = self._conn.execute(
+                    f"SELECT ts_ms, bar_time_ms FROM rebalance_runs WHERE {col} = 1 ORDER BY bar_time_ms ASC"
+                ).fetchall()
+                diffs_h = [
+                    (int(rows[i]["bar_time_ms"]) - int(rows[i - 1]["bar_time_ms"])) / 3_600_000.0
+                    for i in range(1, len(rows))
+                    if int(rows[i]["bar_time_ms"]) > int(rows[i - 1]["bar_time_ms"])
+                ]
+                if diffs_h:
+                    diffs_h.sort()
+                    median_h = diffs_h[len(diffs_h) // 2]
+                    if abs(median_h - target_h) > 1.0:
+                        last_ts = max(int(r["ts_ms"]) for r in rows)
+                        since_ms = max(now, last_ts + 1)
+                    else:
+                        since_ms = 0
+                else:
+                    since_ms = 0
+                self.set_kv(h_key, target_h)
+                self.set_kv(since_key, since_ms)
+            result[since_key] = since_ms
+        return result
+
     def readiness_stats(self) -> dict[str, Any]:
         first_eq = self._conn.execute(
             "SELECT ts_ms, wallet_balance, margin_balance FROM equity_snapshots ORDER BY ts_ms ASC LIMIT 1"
@@ -341,14 +400,17 @@ class Ledger:
         max_dd_row = self._conn.execute(
             "SELECT MAX(drawdown_pct) AS max_dd FROM equity_snapshots"
         ).fetchone()
+        carry_since = int(self.get_kv("carry_gate_since_ms", 0) or 0)
+        tsmom_since = int(self.get_kv("tsmom_gate_since_ms", 0) or 0)
         reb_row = self._conn.execute(
             """
             SELECT
                 COUNT(*) AS runs,
-                COALESCE(SUM(carry_updated), 0) AS carry_updates,
-                COALESCE(SUM(tsmom_updated), 0) AS tsmom_updates
+                COALESCE(SUM(CASE WHEN carry_updated = 1 AND ts_ms >= ? THEN 1 ELSE 0 END), 0) AS carry_updates,
+                COALESCE(SUM(CASE WHEN tsmom_updated = 1 AND ts_ms >= ? THEN 1 ELSE 0 END), 0) AS tsmom_updates
             FROM rebalance_runs
-            """
+            """,
+            (carry_since, tsmom_since),
         ).fetchone()
         ord_row = self._conn.execute(
             """
@@ -379,6 +441,10 @@ class Ledger:
             "max_drawdown_pct": float(max_dd_row["max_dd"] or 0.0) * 100.0 if max_dd_row else 0.0,
             "carry_updates": int(reb_row["carry_updates"] or 0) if reb_row else 0,
             "tsmom_updates": int(reb_row["tsmom_updates"] or 0) if reb_row else 0,
+            "carry_gate_since_ms": carry_since,
+            "tsmom_gate_since_ms": tsmom_since,
+            "carry_rebal_hours": int(self.get_kv("carry_rebal_hours_active", 48) or 48),
+            "tsmom_rebal_hours": int(self.get_kv("tsmom_rebal_hours_active", 48) or 48),
             "orders_total_since_clean": int(ord_row["total"] or 0) if ord_row else 0,
             "orders_failed_since_clean": int(ord_row["failed"] or 0) if ord_row else 0,
             "funding_fee_total": round(funding_fee, 4),

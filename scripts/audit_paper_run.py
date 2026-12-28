@@ -257,8 +257,24 @@ def main() -> None:
     ).fetchall()
 
     # Readiness evaluation via Ledger helper (read-only copy stats)
+    def get_kv_ro(key: str, default):
+        r = conn.execute("SELECT value_json FROM kv_state WHERE key = ?", (key,)).fetchone()
+        return json.loads(r["value_json"]) if r else default
+
+    carry_since = int(get_kv_ro("carry_gate_since_ms", 0) or 0)
+    tsmom_since = int(get_kv_ro("tsmom_gate_since_ms", 0) or 0)
+    carry_h = int(get_kv_ro("carry_rebal_hours_active", cfg.strategy.carry_rebal_hours) or cfg.strategy.carry_rebal_hours)
+    tsmom_h = int(get_kv_ro("tsmom_rebal_hours_active", cfg.strategy.tsmom_rebal_hours) or cfg.strategy.tsmom_rebal_hours)
     max_dd_row = conn.execute("SELECT MAX(drawdown_pct) AS max_dd FROM equity_snapshots").fetchone()
-    reb_row = conn.execute("SELECT COALESCE(SUM(carry_updated),0) c, COALESCE(SUM(tsmom_updated),0) t FROM rebalance_runs").fetchone()
+    reb_row = conn.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN carry_updated = 1 AND ts_ms >= ? THEN 1 ELSE 0 END), 0) c,
+            COALESCE(SUM(CASE WHEN tsmom_updated = 1 AND ts_ms >= ? THEN 1 ELSE 0 END), 0) t
+        FROM rebalance_runs
+        """,
+        (carry_since, tsmom_since),
+    ).fetchone()
     ord_row = conn.execute("SELECT COUNT(*) tot, SUM(CASE WHEN status='FAILED' THEN 1 ELSE 0 END) fail FROM orders WHERE error IS NULL OR error NOT LIKE '%-4005%'").fetchone()
     fund_tot = inc_map.get("FUNDING_FEE", (0.0, 0))[0]
     comm_tot = inc_map.get("COMMISSION", (0.0, 0))[0]
@@ -271,6 +287,10 @@ def main() -> None:
         "max_drawdown_pct": float(max_dd_row["max_dd"] or 0.0) * 100.0,
         "carry_updates": int(reb_row["c"] or 0),
         "tsmom_updates": int(reb_row["t"] or 0),
+        "carry_gate_since_ms": carry_since,
+        "tsmom_gate_since_ms": tsmom_since,
+        "carry_rebal_hours": carry_h,
+        "tsmom_rebal_hours": tsmom_h,
         "orders_total_since_clean": int(ord_row["tot"] or 0),
         "orders_failed_since_clean": int(ord_row["fail"] or 0),
         "funding_fee_total": round(fund_tot, 4),

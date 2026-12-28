@@ -342,3 +342,99 @@ def test_order_avg_price_fallback_and_readiness_net_carry(tmp_path: Path, monkey
     assert canary_cfg.strategy.carry_gross_leverage == 1.0
     assert canary_cfg.strategy.tsmom_gross_leverage == 0.5
     assert canary_cfg.risk.max_total_gross_leverage == 1.5
+
+
+def test_cadence_change_resets_readiness_cycle_counter(tmp_path: Path):
+    from trade_v3.readiness import evaluate_readiness
+
+    ledger = Ledger(tmp_path / "cadence.db")
+    base_ms = 1_797_200_000_000
+    hour_ms = 3_600_000
+
+    # Populate 14d history: Carry every 48h (8 updates) + old TSMOM every 12h (28 updates)
+    ledger.record_equity(
+        wallet_balance=5000.0,
+        margin_balance=5000.0,
+        unrealized_pnl=0.0,
+        peak_equity=5000.0,
+        drawdown_pct=0.0,
+        gross_exposure=2.0,
+        net_exposure=0.0,
+        open_positions=10,
+        risk_scale=1.0,
+        ts_ms=base_ms,
+    )
+    for step in range(28):
+        bar_t = base_ms + step * 12 * hour_ms
+        ledger.record_rebalance(
+            bar_time_ms=bar_t,
+            carry_updated=(step % 4 == 0),
+            tsmom_updated=True,
+            equity=5000.0,
+            drawdown_pct=0.0,
+            risk_scale=1.0,
+            orders_planned=0,
+            orders_filled=0,
+            orders_failed=0,
+            summary={},
+            ts_ms=bar_t + 15_000,
+        )
+
+    switch_now = base_ms + 28 * 12 * hour_ms
+    # Switching TSMOM from 12h -> 48h while keeping Carry at 48h must reset ONLY TSMOM count to 0
+    ledger.sync_cadence_gates(carry_rebal_hours=48, tsmom_rebal_hours=48, now_ms=switch_now)
+    stats = ledger.readiness_stats()
+    assert stats["carry_updates"] == 7  # unchanged 48h cadence preserved
+    assert stats["tsmom_updates"] == 0  # old 12h updates excluded!
+    assert stats["tsmom_gate_since_ms"] >= switch_now
+
+    rd = evaluate_readiness(
+        environment="SANDBOX",
+        stats=stats,
+        open_positions=10,
+        native_stops_count=10,
+        current_drawdown_pct=1.0,
+        max_drawdown_pct=5.0,
+        now_ms=switch_now,
+    )
+    checks = {c["key"]: c for c in rd["checks"]}
+    assert checks["carry_cycles"]["status"] == "PASS"
+    assert checks["tsmom_cycles"]["status"] == "IN_PROGRESS"
+    assert checks["tsmom_cycles"]["target"] == "≥ 7 次"
+    assert rd["ready_for_live"] is False
+
+    # Record 7 new 48h TSMOM updates after the switch -> must now PASS
+    for k in range(7):
+        t_new = switch_now + (k + 1) * 48 * hour_ms
+        ledger.record_rebalance(
+            bar_time_ms=t_new,
+            carry_updated=True,
+            tsmom_updated=True,
+            equity=5000.0,
+            drawdown_pct=0.0,
+            risk_scale=1.0,
+            orders_planned=0,
+            orders_filled=0,
+            orders_failed=0,
+            summary={},
+            ts_ms=t_new + 15_000,
+        )
+    stats2 = ledger.readiness_stats()
+    assert stats2["tsmom_updates"] == 7
+
+    # Future cadence change (48h -> 24h) must also auto-reset to 0 with target >= 14
+    later_ms = switch_now + 10 * 48 * hour_ms
+    ledger.sync_cadence_gates(carry_rebal_hours=48, tsmom_rebal_hours=24, now_ms=later_ms)
+    stats3 = ledger.readiness_stats()
+    assert stats3["tsmom_updates"] == 0
+    rd3 = evaluate_readiness(
+        environment="SANDBOX",
+        stats=stats3,
+        open_positions=10,
+        native_stops_count=10,
+        current_drawdown_pct=1.0,
+        max_drawdown_pct=5.0,
+        now_ms=later_ms,
+    )
+    assert {c["key"]: c for c in rd3["checks"]}["tsmom_cycles"]["target"] == "≥ 14 次"
+    ledger.close()

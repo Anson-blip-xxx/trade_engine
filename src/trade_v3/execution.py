@@ -58,6 +58,10 @@ class PortfolioExecutor:
         self.last_native_stops_count: int | None = None
         self._last_income_sync_ms: int = 0
         self._rebalance_lock = asyncio.Lock()
+        self.ledger.sync_cadence_gates(
+            carry_rebal_hours=config.strategy.carry_rebal_hours,
+            tsmom_rebal_hours=config.strategy.tsmom_rebal_hours,
+        )
 
     async def fetch_account_snapshot(self) -> AccountSnapshot:
         acct, raw_positions = await asyncio.gather(
