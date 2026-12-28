@@ -359,6 +359,17 @@ class Ledger:
             WHERE error IS NULL OR error NOT LIKE '%-4005%'
             """
         ).fetchone()
+        inc_row = self._conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN income_type = 'FUNDING_FEE' THEN income ELSE 0 END), 0.0) AS funding_fee,
+                COALESCE(SUM(CASE WHEN income_type = 'COMMISSION' THEN income ELSE 0 END), 0.0) AS commission
+            FROM income_events
+            WHERE asset = 'USDT'
+            """
+        ).fetchone()
+        funding_fee = float(inc_row["funding_fee"] or 0.0) if inc_row else 0.0
+        commission = float(inc_row["commission"] or 0.0) if inc_row else 0.0
         return {
             "first_equity_ts_ms": int(first_eq["ts_ms"]) if first_eq else None,
             "first_wallet_balance": float(first_eq["wallet_balance"]) if first_eq else 0.0,
@@ -370,6 +381,9 @@ class Ledger:
             "tsmom_updates": int(reb_row["tsmom_updates"] or 0) if reb_row else 0,
             "orders_total_since_clean": int(ord_row["total"] or 0) if ord_row else 0,
             "orders_failed_since_clean": int(ord_row["failed"] or 0) if ord_row else 0,
+            "funding_fee_total": round(funding_fee, 4),
+            "commission_total": round(commission, 4),
+            "net_carry_usdt": round(funding_fee + commission, 4),
         }
 
     def recent_orders(self, limit: int = 100) -> list[dict[str, Any]]:

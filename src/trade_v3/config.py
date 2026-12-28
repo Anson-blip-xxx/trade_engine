@@ -92,6 +92,7 @@ class RiskConfig(BaseModel):
     margin_type: str = "CROSSED"  # Cross margin supports long/short portfolio margin offsetting!
 
     rebalance_deadband_weight: float = 0.03  # Skip tiny rebalances < 3% of equity
+    min_target_weight: float = 0.01          # Snap sub-1% (or sub-minNotional) targets to 0 to prevent micro-flips/dust
     min_order_notional_usdt: float = 10.0
 
     # Catastrophic exchange-native STOP_MARKET safety net on every open position
@@ -160,6 +161,16 @@ class EngineConfig(BaseModel):
     @classmethod
     def from_env(cls) -> "EngineConfig":
         env = os.environ.get("V3_ENV", "SANDBOX").upper()
+        strat_kwargs: dict[str, float] = {}
+        if os.environ.get("V3_CARRY_GROSS"):
+            strat_kwargs["carry_gross_leverage"] = float(os.environ["V3_CARRY_GROSS"])
+        if os.environ.get("V3_TSMOM_GROSS"):
+            strat_kwargs["tsmom_gross_leverage"] = float(os.environ["V3_TSMOM_GROSS"])
+        risk_kwargs: dict[str, float] = {}
+        if os.environ.get("V3_MAX_GROSS"):
+            risk_kwargs["max_total_gross_leverage"] = float(os.environ["V3_MAX_GROSS"])
+        if os.environ.get("V3_MIN_TARGET_WEIGHT"):
+            risk_kwargs["min_target_weight"] = float(os.environ["V3_MIN_TARGET_WEIGHT"])
         return cls(
             environment=env,
             live_ack=os.environ.get("V3_LIVE_ACK", ""),
@@ -179,6 +190,8 @@ class EngineConfig(BaseModel):
                     str(Path(__file__).resolve().parents[2] / "data_cache"),
                 )
             ),
+            strategy=StrategyConfig(**strat_kwargs),
+            risk=RiskConfig(**risk_kwargs),
             dashboard_host=os.environ.get("V3_DASHBOARD_HOST", "127.0.0.1"),
             dashboard_port=int(os.environ.get("V3_DASHBOARD_PORT", "18090")),
             enable_telegram=os.environ.get("V3_ENABLE_TELEGRAM", "true").lower() == "true",

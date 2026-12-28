@@ -294,6 +294,20 @@ class BinanceFuturesClient:
             params["reduceOnly"] = "true"
         return await self._request("POST", "/fapi/v1/order", params, signed=True)
 
+    async def get_order(
+        self,
+        *,
+        symbol: str,
+        order_id: int | str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"symbol": symbol}
+        if order_id is not None and str(order_id) != "":
+            params["orderId"] = str(order_id)
+        elif client_order_id:
+            params["origClientOrderId"] = client_order_id
+        return await self._request("GET", "/fapi/v1/order", params, signed=True)
+
     async def get_open_algo_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
         params = {"symbol": symbol} if symbol else {}
         try:

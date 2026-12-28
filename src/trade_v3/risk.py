@@ -95,6 +95,15 @@ def plan_rebalance_orders(
         cur_qty = float(current_positions.get(sym, 0.0))
         cur_w = (cur_qty * px) / equity if equity > 0 else 0.0
         tgt_w = float(capped.get(sym, 0.0))
+        min_notional = max(float(rule.min_notional), cfg.min_order_notional_usdt)
+
+        # Snap tiny/untradable target weights (e.g. near-zero TSMOM noise) to 0.0
+        # so we cleanly exit instead of creating sub-minNotional dust or micro-flips.
+        if abs(tgt_w) > 0 and (
+            abs(tgt_w) < cfg.min_target_weight
+            or abs(tgt_w) * equity < min_notional
+        ):
+            tgt_w = 0.0
 
         # Closing an existing position completely -> always execute (bypass deadband!)
         if abs(tgt_w) < 1e-6 and abs(cur_qty) > 0:
@@ -115,15 +124,14 @@ def plan_rebalance_orders(
                 )
             continue
 
-        # Deadband check for non-zero target
+        # Deadband check for non-zero target (applies to small flips around zero too!)
         flipping = (cur_qty > 0 and tgt_w < 0) or (cur_qty < 0 and tgt_w > 0)
-        if not flipping and abs(tgt_w - cur_w) < cfg.rebalance_deadband_weight:
+        if abs(tgt_w - cur_w) < cfg.rebalance_deadband_weight:
             continue
 
         tgt_qty = (tgt_w * equity) / px
         delta_qty = tgt_qty - cur_qty
         delta_notional = abs(delta_qty) * px
-        min_notional = max(float(rule.min_notional), cfg.min_order_notional_usdt)
         if delta_notional < min_notional:
             continue
 

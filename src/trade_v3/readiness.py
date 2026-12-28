@@ -152,18 +152,37 @@ def evaluate_readiness(
         )
     )
 
-    # 7. Realized funding / wallet carry sanity
-    # Note: short-term price noise is fine, but over 14d net funding + realized wallet should stay healthy
-    funding_status = "PASS" if (elapsed_days >= 7.0 and wallet_delta > 0) else ("IN_PROGRESS" if wallet_delta >= -50 else "FAIL")
+    # 7. Realized net funding carry sanity (FUNDING_FEE + COMMISSION > 0)
+    # Decoupled from short-term TSMOM realized whipsaws so the gate accurately verifies
+    # that Carry funding genuinely covers execution fees.
+    has_income_breakdown = "funding_fee_total" in stats
+    funding_fee_total = float(stats.get("funding_fee_total", 0.0) or 0.0)
+    commission_total = float(stats.get("commission_total", 0.0) or 0.0)
+    net_carry = (
+        float(stats.get("net_carry_usdt", funding_fee_total + commission_total))
+        if has_income_breakdown
+        else wallet_delta
+    )
+    if elapsed_days >= 7.0 and net_carry > 0:
+        funding_status = "PASS"
+    elif elapsed_days >= 7.0 and net_carry <= 0:
+        funding_status = "FAIL"
+    else:
+        funding_status = "IN_PROGRESS"
+    cur_carry_str = (
+        f"{net_carry:+.2f} USDT (资金费 {funding_fee_total:+.2f} / 手续费 {commission_total:.2f})"
+        if has_income_breakdown
+        else f"{wallet_delta:+.2f} USDT (净值 {paper_ret_pct:+.2f}%)"
+    )
     checks.append(
         GateCheck(
             key="funding_carry",
-            title="已实现钱包/资金费正贡献",
+            title="净资金费率 Carry 贡献",
             target="> 0 USDT (≥7天观测)",
-            current=f"{wallet_delta:+.2f} USDT (净值 {paper_ret_pct:+.2f}%)",
-            progress_pct=100.0 if funding_status == "PASS" else (50.0 if wallet_delta > 0 else 10.0),
+            current=cur_carry_str,
+            progress_pct=100.0 if funding_status == "PASS" else (min(95.0, elapsed_days / 7.0 * 100.0) if net_carry > 0 else 10.0),
             status=funding_status,
-            note="验证 Carry 端能真实持续收到正资金费（抵消手续费）",
+            note="验证 Carry 端收到的资金费持续覆盖全部交易手续费（不受 TSMOM 平仓波动干扰）",
         )
     )
 

@@ -422,11 +422,36 @@ class PortfolioExecutor:
                     reduce_only=order.reduce_only,
                 )
                 status = str(res.get("status", "UNKNOWN"))
-                avg_px = float(res.get("avgPrice", 0.0) or 0.0) or order.ref_price
+                avg_px = float(res.get("avgPrice", 0.0) or 0.0)
                 exec_qty = float(res.get("executedQty", 0.0) or 0.0)
+                order_id = res.get("orderId")
+                # Binance MARKET orders often return avgPrice="0.00000" synchronously;
+                # query the settled order so ledger & slippage telemetry capture true fills.
+                if (avg_px <= 0 or exec_qty <= 0 or status == "NEW") and hasattr(self.client, "get_order"):
+                    for delay in (0.15, 0.35):
+                        await asyncio.sleep(delay)
+                        try:
+                            queried = await self.client.get_order(
+                                symbol=order.symbol,
+                                order_id=order_id,
+                                client_order_id=cid,
+                            )
+                            q_avg = float(queried.get("avgPrice", 0.0) or 0.0)
+                            q_qty = float(queried.get("executedQty", 0.0) or 0.0)
+                            if q_avg > 0:
+                                avg_px = q_avg
+                            if q_qty > 0:
+                                exec_qty = q_qty
+                            status = str(queried.get("status", status))
+                            if avg_px > 0 and exec_qty > 0:
+                                break
+                        except Exception as q_exc:
+                            log.debug("get_order fill lookup %s %s: %s", order.symbol, cid, q_exc)
+                if avg_px <= 0:
+                    avg_px = order.ref_price
                 self.ledger.record_order(
                     client_order_id=cid,
-                    exchange_order_id=str(res.get("orderId", "")),
+                    exchange_order_id=str(order_id or ""),
                     symbol=order.symbol,
                     side=order.side,
                     order_type="MARKET",
@@ -439,9 +464,17 @@ class PortfolioExecutor:
                     status=status,
                     reason=order.reason,
                 )
+                slip_bps = (
+                    (1.0 if order.side == "BUY" else -1.0)
+                    * (avg_px - order.ref_price)
+                    / order.ref_price
+                    * 10_000.0
+                    if order.ref_price > 0
+                    else 0.0
+                )
                 log.info(
-                    "ORDER %s %s %s qty=%s @ %.6f (%s -> %s)",
-                    order.reason, order.symbol, order.side, order.quantity, avg_px, status, res.get("orderId")
+                    "ORDER %s %s %s qty=%s @ %.6f (ref=%.6f slip=%+.1fbps %s -> %s)",
+                    order.reason, order.symbol, order.side, order.quantity, avg_px, order.ref_price, slip_bps, status, order_id
                 )
                 filled += 1
             except Exception as exc:

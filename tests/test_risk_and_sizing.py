@@ -68,3 +68,37 @@ def test_catastrophic_stop_rounding():
     assert side == "SELL" and px == Decimal("2460")
     side, px = catastrophic_stop_price(entry_price=3000.0, position_qty=-1.5, stop_pct=0.18, rule=rule)
     assert side == "BUY" and px == Decimal("3540")
+
+
+def test_dust_target_snaps_to_close_and_blocks_micro_flip():
+    cfg = RiskConfig(rebalance_deadband_weight=0.03, min_target_weight=0.01, min_order_notional_usdt=10.0)
+    rules = _rules()
+    prices = {"BTCUSDT": 100000.0, "ETHUSDT": 3000.0, "SOLUSDT": 200.0, "DOGEUSDT": 0.2}
+    # SOL has a tiny $0.40 dust short while target is +0.2% ($10 < 1% min_target_weight) -> must CLOSE_EXIT, not FLIP
+    # ETH has +1.2% long and target flips to -1.2% short (delta=2.4% < 3% deadband) -> must NOT micro-flip
+    # BTC has +2.0% long ($100) and target is +0.8% ($40 < $100 BTC minNotional) -> must CLOSE_EXIT
+    current = {"SOLUSDT": -0.2, "ETHUSDT": 0.02, "BTCUSDT": 0.001}
+    targets = {"SOLUSDT": 0.002, "ETHUSDT": -0.012, "BTCUSDT": 0.008}
+
+    dec = plan_rebalance_orders(
+        equity=5000.0,
+        peak_equity=5000.0,
+        raw_target_weights=targets,
+        current_positions=current,
+        mark_prices=prices,
+        rules=rules,
+        cfg=cfg,
+    )
+    by_sym = {o.symbol: o for o in dec.orders}
+    assert "SOLUSDT" in by_sym
+    assert by_sym["SOLUSDT"].reason == "CLOSE_EXIT"
+    assert by_sym["SOLUSDT"].reduce_only is True
+    assert by_sym["SOLUSDT"].side == "BUY"
+    assert by_sym["SOLUSDT"].quantity == Decimal("0.2")
+
+    assert "BTCUSDT" in by_sym
+    assert by_sym["BTCUSDT"].reason == "CLOSE_EXIT"
+    assert by_sym["BTCUSDT"].reduce_only is True
+
+    # ETH small flip delta (2.4% < 3.0% deadband) is suppressed
+    assert "ETHUSDT" not in by_sym

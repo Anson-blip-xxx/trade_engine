@@ -260,6 +260,8 @@ def main() -> None:
     max_dd_row = conn.execute("SELECT MAX(drawdown_pct) AS max_dd FROM equity_snapshots").fetchone()
     reb_row = conn.execute("SELECT COALESCE(SUM(carry_updated),0) c, COALESCE(SUM(tsmom_updated),0) t FROM rebalance_runs").fetchone()
     ord_row = conn.execute("SELECT COUNT(*) tot, SUM(CASE WHEN status='FAILED' THEN 1 ELSE 0 END) fail FROM orders WHERE error IS NULL OR error NOT LIKE '%-4005%'").fetchone()
+    fund_tot = inc_map.get("FUNDING_FEE", (0.0, 0))[0]
+    comm_tot = inc_map.get("COMMISSION", (0.0, 0))[0]
     stats = {
         "first_equity_ts_ms": int(first_eq["ts_ms"]),
         "first_wallet_balance": float(first_eq["wallet_balance"]),
@@ -271,7 +273,21 @@ def main() -> None:
         "tsmom_updates": int(reb_row["t"] or 0),
         "orders_total_since_clean": int(ord_row["tot"] or 0),
         "orders_failed_since_clean": int(ord_row["fail"] or 0),
+        "funding_fee_total": round(fund_tot, 4),
+        "commission_total": round(comm_tot, 4),
+        "net_carry_usdt": round(fund_tot + comm_tot, 4),
     }
+
+    # Slippage telemetry on fills that captured a distinct exchange avgPrice
+    fill_rows = conn.execute(
+        "SELECT side, ref_price, avg_fill_price, notional_usdt FROM orders WHERE status='FILLED' AND avg_fill_price IS NOT NULL AND ref_price > 0"
+    ).fetchall()
+    measured_slips = []
+    for fr in fill_rows:
+        if abs(float(fr["avg_fill_price"]) - float(fr["ref_price"])) > 1e-12:
+            sign = 1.0 if fr["side"] == "BUY" else -1.0
+            bps = sign * (float(fr["avg_fill_price"]) - float(fr["ref_price"])) / float(fr["ref_price"]) * 10_000.0
+            measured_slips.append((bps, float(fr["notional_usdt"])))
     rd = evaluate_readiness(
         environment="SANDBOX",
         stats=stats,
@@ -290,6 +306,12 @@ def main() -> None:
     print(f"Offline Sim Eq  : {sim['initial_equity']:.2f} -> {sim['final_equity']:.2f} USDT ({sim['sim_return_pct']:+.2f}% @ {args.fee_bps_oneway:.1f} bps 1-way)")
     print(f"Tracking Error  : {tracking_err:+.2f}%  (GO_LIVE Gate: |TE| < 2.00% / veto if < -3.00%)")
     print(f"Sim Breakdown   : Price={sim['sim_price_pnl_usdt']:+.2f}, Funding={sim['sim_funding_usdt']:+.2f}, Fees={sim['sim_fees_usdt']:+.2f}, MaxDD=-{sim['sim_max_dd_pct']:.2f}%")
+    if measured_slips:
+        tot_n = sum(n for _, n in measured_slips)
+        w_slip = sum(b * n for b, n in measured_slips) / max(tot_n, 1e-9)
+        print(f"Fill Slippage   : {w_slip:+.2f} bps weighted across {len(measured_slips)}/{len(fill_rows)} measured fills")
+    else:
+        print(f"Fill Slippage   : 0/{len(fill_rows)} fills had distinct avgPrice (awaiting post-fix fills)")
     print("-" * 72)
     print(f"Wallet Reconcile: Exchange Delta={wallet_delta:+.2f} USDT vs Ledger Income Sum={inc_net:+.2f} USDT (diff={wallet_delta - inc_net:+.2f})")
     for k in ("FUNDING_FEE", "REALIZED_PNL", "COMMISSION"):

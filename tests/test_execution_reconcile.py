@@ -254,3 +254,91 @@ def test_income_sync_overlap_and_composite_pk_migration(tmp_path: Path):
 
     asyncio.run(_run())
     ledger.close()
+
+
+def test_order_avg_price_fallback_and_readiness_net_carry(tmp_path: Path, monkeypatch):
+    from trade_v3.readiness import evaluate_readiness
+
+    class ZeroAvgClient(MockBinanceClient):
+        async def place_market_order(self, *, symbol, side, quantity, client_order_id, reduce_only=False):
+            rec = await super().place_market_order(
+                symbol=symbol, side=side, quantity=quantity, client_order_id=client_order_id, reduce_only=reduce_only
+            )
+            # Simulate Binance returning avgPrice=0.00000 synchronously
+            rec["avgPrice"] = "0.00000"
+            rec["status"] = "NEW"
+            return rec
+
+        async def get_order(self, *, symbol, order_id=None, client_order_id=None):
+            # Settled fill with +5 bps slippage vs mark
+            px = self.prices[symbol] * 1.0005
+            return {
+                "orderId": order_id,
+                "symbol": symbol,
+                "status": "FILLED",
+                "avgPrice": f"{px:.4f}",
+                "executedQty": "500",
+            }
+
+    async def _run():
+        client = ZeroAvgClient()
+        cfg = EngineConfig(
+            environment="SANDBOX",
+            state_dir=tmp_path,
+            majors=("BTCUSDT", "ETHUSDT", "SOLUSDT"),
+            universe=("BTCUSDT", "ETHUSDT", "SOLUSDT"),
+        )
+        ledger = Ledger(tmp_path / "fill.db")
+        executor = PortfolioExecutor(
+            config=cfg,
+            client=client,  # type: ignore[arg-type]
+            market_data=StubMarketData(),  # type: ignore[arg-type]
+            ledger=ledger,
+            notifier=TelegramNotifier(None, enabled=False),
+        )
+        await executor.run_rebalance_cycle(force_rebalance=True)
+        orders = ledger.recent_orders(10)
+        assert orders
+        # Every order should have queried true avgPrice != ref_price
+        for o in orders:
+            assert o["status"] == "FILLED"
+            assert abs(o["avg_fill_price"] - o["ref_price"]) > 0
+        ledger.close()
+
+    asyncio.run(_run())
+
+    # Readiness Gate #7: positive net funding carry passes even if wallet_delta < 0 from TSMOM realized losses
+    rd = evaluate_readiness(
+        environment="SANDBOX",
+        stats={
+            "first_equity_ts_ms": 1_700_000_000_000,
+            "first_wallet_balance": 5000.0,
+            "latest_wallet_balance": 4950.0,
+            "first_margin_balance": 5000.0,
+            "latest_margin_balance": 4700.0,
+            "carry_updates": 7,
+            "tsmom_updates": 28,
+            "orders_total_since_clean": 50,
+            "orders_failed_since_clean": 0,
+            "funding_fee_total": 60.0,
+            "commission_total": -7.0,
+            "net_carry_usdt": 53.0,
+        },
+        open_positions=10,
+        native_stops_count=10,
+        current_drawdown_pct=6.0,
+        max_drawdown_pct=7.5,
+        now_ms=1_700_000_000_000 + 14 * 86_400_000,
+    )
+    gate7 = {c["key"]: c for c in rd["checks"]}["funding_carry"]
+    assert gate7["status"] == "PASS"
+    assert rd["ready_for_live"] is True
+
+    # Env overrides for Stage 1 Canary Live half-leverage profile
+    monkeypatch.setenv("V3_CARRY_GROSS", "1.0")
+    monkeypatch.setenv("V3_TSMOM_GROSS", "0.5")
+    monkeypatch.setenv("V3_MAX_GROSS", "1.5")
+    canary_cfg = EngineConfig.from_env()
+    assert canary_cfg.strategy.carry_gross_leverage == 1.0
+    assert canary_cfg.strategy.tsmom_gross_leverage == 0.5
+    assert canary_cfg.risk.max_total_gross_leverage == 1.5
