@@ -38,7 +38,7 @@ def evaluate_readiness(
     # Targets for Stage 0 (SANDBOX Paper) -> Stage 1 (Canary Live)
     target_days = 14.0
     target_carry_cycles = 7
-    target_tsmom_cycles = 24
+    target_tsmom_cycles = 7
     min_fill_rate = 0.98
     max_allowed_dd = 25.0  # Paper max DD guard (well below 2.5y backtest worst -27%)
 
@@ -89,11 +89,11 @@ def evaluate_readiness(
         )
     )
 
-    # 3. TSMOM 12h updates completed
+    # 3. TSMOM 48h updates completed
     checks.append(
         GateCheck(
             key="tsmom_cycles",
-            title="TSMOM 12h 趋势更新次数",
+            title="TSMOM 48h 趋势更新次数",
             target=f"≥ {target_tsmom_cycles} 次",
             current=f"{tsmom_cycles} 次",
             progress_pct=min(100.0, tsmom_cycles / target_tsmom_cycles * 100.0),

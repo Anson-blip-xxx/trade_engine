@@ -1,7 +1,7 @@
 """Single-process asyncio orchestrator for Trade Engine V3.
 
 Runs:
-1. Hourly closed-bar strategy sync & rebalance loop (Carry 48h / TSMOM 12h)
+1. Hourly closed-bar strategy sync & rebalance loop (Carry 48h / TSMOM 48h)
 2. 60-second health, equity snapshot, drawdown governor, and native stop audit loop
 3. Lightweight FastAPI monitoring & control dashboard
 """
@@ -81,7 +81,7 @@ async def run_engine(cfg: EngineConfig) -> None:
         await notifier.send(
             f"🚀 <b>Trade Engine V3 Started</b>\n"
             f"Env: <code>{cfg.environment}</code> | Equity: <b>{snap.margin_balance:.2f} USDT</b>\n"
-            f"Open Positions: {len(snap.positions)} | Strategy: Carry(48h)+MajorsTSMOM(12h)"
+            f"Open Positions: {len(snap.positions)} | Strategy: Carry(48h)+MajorsTSMOM(48h)"
         )
         await executor.run_rebalance_cycle(force_rebalance=False)
     except Exception as exc:

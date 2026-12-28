@@ -12,14 +12,14 @@ Shared 1:1 between [strategy.py](src/trade_v3/strategy.py) and [final_validation
    - Selection: Rank-hysteresis (`enter_k = 5`, `exit_k = 12`) — goes **Long** the 5 most negative funding contracts and **Short** the 5 most positive funding contracts, holding until rank exits top/bottom 12 to crush turnover & fees.
    - Weighting: Inverse realized volatility (168h) within each leg (dollar-neutral).
 
-2. **Sleeve 2 — Top-7 Majors Volatility-Targeted Trend Following (TSMOM, 0.9x Gross, 12h Rebalance)**
+2. **Sleeve 2 — Top-7 Majors Volatility-Targeted Trend Following (TSMOM, 0.9x Gross, 48h Rebalance)**
    - Assets: `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `BNBUSDT`, `XRPUSDT`, `TRXUSDT`, `LTCUSDT`.
    - Signal: Multi-horizon EMA crossover (`48h, 120h, 240h, 480h, 720h`) normalized by realized volatility and bounded via `tanh`.
    - Low daily return correlation (`~0.13`) with Sleeve 1; provides strong directional alpha during bear/bull trends when funding dispersion compresses.
 
 ### Backtest Summary (Zero-Lookahead, 16 bps Roundtrip Taker+Slippage + Real 8h Funding)
 - **Baseline (`V3_Balanced_2.2x_48h`)**: +322.5% total return (+82.5% CAGR), **Sharpe 2.10**, **Calmar 4.56**, MaxDD **-18.1%**, IS Sharpe **2.17** / OOS Sharpe **1.91** (21/29 positive months).
-- **Production Profile (`2.9x max gross`: 2.0x Carry 48h + 0.9x Majors TSMOM 12h)**: ~95–105% CAGR, ~24–28% MaxDD, positive across 2x (32 bps) and 3x (48 bps) friction stress tests.
+- **Production Profile (`2.9x max gross`: 2.0x Carry 48h + 0.9x Majors TSMOM 48h)**: ~98–105% CAGR, Sharpe ~1.89, Calmar ~4.21, ~24% MaxDD, positive across 2x (32 bps) and 3x (48 bps) friction stress tests.
 
 ## Risk & Safety Controls ([risk.py](src/trade_v3/risk.py))
 - **Gross & Single-Symbol Caps**: Max 2.9x gross portfolio exposure, max 50% per symbol, 5x cross-margin on Binance.

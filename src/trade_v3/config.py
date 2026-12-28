@@ -73,7 +73,7 @@ class StrategyConfig(BaseModel):
 
     # Sleeve 2: Top-7 Majors Volatility-Targeted Trend Following (TSMOM)
     tsmom_gross_leverage: float = 0.9
-    tsmom_rebal_hours: int = 12
+    tsmom_rebal_hours: int = 48
     tsmom_horizons: tuple[int, ...] = (48, 120, 240, 480, 720)
     tsmom_max_single_weight: float = 0.45
 
@@ -166,6 +166,8 @@ class EngineConfig(BaseModel):
             strat_kwargs["carry_gross_leverage"] = float(os.environ["V3_CARRY_GROSS"])
         if os.environ.get("V3_TSMOM_GROSS"):
             strat_kwargs["tsmom_gross_leverage"] = float(os.environ["V3_TSMOM_GROSS"])
+        if os.environ.get("V3_TSMOM_REBAL_HOURS"):
+            strat_kwargs["tsmom_rebal_hours"] = int(os.environ["V3_TSMOM_REBAL_HOURS"])
         risk_kwargs: dict[str, float] = {}
         if os.environ.get("V3_MAX_GROSS"):
             risk_kwargs["max_total_gross_leverage"] = float(os.environ["V3_MAX_GROSS"])

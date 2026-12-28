@@ -8,7 +8,7 @@ Two orthogonal, empirically validated sleeves (daily return correlation ~0.13):
    - Enters Top-K most negative funding (Long) and Bottom-K most positive funding (Short)
    - Holds positions until rank exits top/bottom exit_k (hysteresis crushes fee churn)
    - Inverse-volatility weighted within each leg (dollar-neutral!)
-2. Top-7 Majors Volatility-Targeted Trend Following (TSMOM, 12h rebalance):
+2. Top-7 Majors Volatility-Targeted Trend Following (TSMOM, 48h rebalance):
    - Multi-horizon EMA crossover (48h, 120h, 240h, 480h, 720h) normalized by realized volatility
    - Captures strong directional bull/bear trends when funding dispersion compresses
 """
@@ -185,7 +185,7 @@ def evaluate_live_strategy(
 ) -> StrategySnapshot:
     """Compute latest target weights from strictly closed bars.
 
-    Respects sleeve rebalance cadences (Carry: 48h, TSMOM: 12h) to eliminate fee churn.
+    Respects sleeve rebalance cadences (Carry: 48h, TSMOM: 48h) to eliminate fee churn.
     """
     bar_time_ms = int(close_df.index[-1])
     vol_df = compute_realized_vol(close_df, cfg.vol_window_h).clip(lower=0.18)

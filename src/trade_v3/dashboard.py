@@ -101,7 +101,7 @@ HTML_PAGE = """<!doctype html>
       </div>
     </div>
     <div class="card">
-      <h2><span>双策略目标权重 (Carry 48h + TSMOM 12h)</span></h2>
+      <h2><span>双策略目标权重 (Carry 48h + TSMOM 48h)</span></h2>
       <div id="sleeveMeta" style="font-size:12px;color:var(--muted);margin-bottom:10px;"></div>
       <div style="overflow-x:auto;">
       <table>
